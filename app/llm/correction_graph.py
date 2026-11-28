@@ -38,6 +38,7 @@ from pydantic import (
 from langgraph.graph import StateGraph, END
 
 from app.rag.ingest import retrieve_many
+from app.llm.provider_client import dispatch_llm_generate
 
 
 GEMINI_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models"
@@ -291,7 +292,9 @@ class CorrectionState(TypedDict, total=False):
     clinical_case: bool
     case_context: str  # remembered patient context (in), updated by _detect_case (out)
     is_new_case: bool  # set by _detect_case
-    model: str  # Gemini model id (from z_api's global setting); env fallback if absent
+    model: str  # Active model id (from z_api ProviderQcm / DashboardSettings)
+    provider: str  # Active provider id ("gemini" | "anthropic" | "openai" | "groq" | "mistral" | "openrouter")
+    api_key: str  # Decrypted provider key forwarded by z_api (never logged)
 
 
 _RETRYABLE = {429, 500, 502, 503, 504}
@@ -306,11 +309,23 @@ def _post_gemini(url: str, body: Dict[str, Any], timeout: int = 110):
                 url, json=body, headers={"Content-Type": "application/json"},
                 timeout=timeout,
             )
-            if resp.status_code in _RETRYABLE and attempt == 0:
-                last_exc = requests.HTTPError(f"HTTP {resp.status_code}")
-                time.sleep(1.5)
-                continue
-            resp.raise_for_status()
+            if not resp.ok:
+                err_msg = ""
+                try:
+                    payload = resp.json()
+                    if isinstance(payload, dict) and isinstance(payload.get("error"), dict):
+                        err_msg = str(payload["error"].get("message") or "").strip()
+                except Exception:
+                    err_msg = ""
+                if resp.status_code in _RETRYABLE and attempt == 0:
+                    last_exc = RuntimeError(
+                        f"Gemini HTTP {resp.status_code}: {err_msg or resp.reason}"
+                    )
+                    time.sleep(1.5)
+                    continue
+                raise RuntimeError(
+                    f"Gemini HTTP {resp.status_code}: {err_msg or resp.reason}"
+                )
             return resp
         except (requests.Timeout, requests.ConnectionError) as exc:
             last_exc = exc
@@ -353,12 +368,13 @@ def _gemini_generate(
     web_search: bool = False,
     response_schema: Optional[Dict[str, Any]] = None,
     model: Optional[str] = None,
+    api_key: Optional[str] = None,
 ) -> str:
     """Low-level Gemini REST call. Returns the concatenated text of part 0..n."""
-    api_key = os.getenv("GEMINI_API_KEY", "")
-    if not api_key:
+    resolved_key = (api_key or "").strip() or os.getenv("GEMINI_API_KEY", "")
+    if not resolved_key:
         raise RuntimeError("GEMINI_API_KEY not configured")
-    model = model or os.getenv("GEMINI_MODEL", "gemini-2.0-flash")
+    model = model or os.getenv("GEMINI_MODEL", "gemini-flash-latest")
 
     body: Dict[str, Any] = {
         "contents": contents,
@@ -382,7 +398,7 @@ def _gemini_generate(
         body["generationConfig"]["responseSchema"] = response_schema
 
     resp = _post_gemini(
-        f"{GEMINI_ENDPOINT}/{model}:generateContent?key={api_key}", body
+        f"{GEMINI_ENDPOINT}/{model}:generateContent?key={resolved_key}", body
     )
     data = resp.json()
     parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
@@ -394,13 +410,14 @@ def _gemini_grounded(
     contents: List[Dict[str, Any]],
     *,
     model: Optional[str] = None,
+    api_key: Optional[str] = None,
 ):
     """Grounded (Google Search) call. Returns (text, sources) where sources are
     the REAL citation URLs from groundingMetadata — which the plain text drops."""
-    api_key = os.getenv("GEMINI_API_KEY", "")
-    if not api_key:
+    resolved_key = (api_key or "").strip() or os.getenv("GEMINI_API_KEY", "")
+    if not resolved_key:
         raise RuntimeError("GEMINI_API_KEY not configured")
-    model = model or os.getenv("GEMINI_MODEL", "gemini-2.0-flash")
+    model = model or os.getenv("GEMINI_MODEL", "gemini-flash-latest")
 
     body: Dict[str, Any] = {
         "contents": contents,
@@ -414,7 +431,7 @@ def _gemini_grounded(
         body["system_instruction"] = {"parts": [{"text": system_prompt}]}
 
     resp = _post_gemini(
-        f"{GEMINI_ENDPOINT}/{model}:generateContent?key={api_key}", body
+        f"{GEMINI_ENDPOINT}/{model}:generateContent?key={resolved_key}", body
     )
     cand = resp.json().get("candidates", [{}])[0]
     text = "".join(
@@ -426,6 +443,35 @@ def _gemini_grounded(
         if web.get("uri"):
             sources.append({"title": web.get("title") or web["uri"], "uri": web["uri"]})
     return text, sources
+
+
+def _llm_generate(
+    system_prompt: str,
+    contents: List[Dict[str, Any]],
+    *,
+    web_search: bool = False,
+    response_schema: Optional[Dict[str, Any]] = None,
+    model: Optional[str] = None,
+    provider: Optional[str] = None,
+    api_key: Optional[str] = None,
+) -> str:
+    """Unified generation call routing to the active provider."""
+    resolved_provider = (provider or "gemini").strip().lower() or "gemini"
+    if resolved_provider != "gemini":
+        _log(
+            f"  → {resolved_provider} · {model or '(défaut)'}"
+            f"{' · schéma JSON' if response_schema is not None else ''}"
+        )
+    return dispatch_llm_generate(
+        system_prompt,
+        contents,
+        gemini_fn=_gemini_generate,
+        web_search=web_search,
+        response_schema=response_schema,
+        model=model,
+        provider=resolved_provider,
+        api_key=api_key,
+    )
 
 
 def _retrieve_context(state: CorrectionState) -> CorrectionState:
@@ -658,7 +704,11 @@ def _split_questions(message: str, remembered_context: str = "") -> List[str]:
 
 
 def _llm_is_new_case(
-    prev_context: str, message: str, model: Optional[str] = None
+    prev_context: str,
+    message: str,
+    model: Optional[str] = None,
+    provider: Optional[str] = None,
+    api_key: Optional[str] = None,
 ) -> bool:
     """Small classifier: does `message` START a new clinical case?"""
     prompt = (
@@ -669,8 +719,12 @@ def _llm_is_new_case(
         f"NOUVEAU TEXTE:\n{message}"
     )
     try:
-        out = _gemini_generate(
-            "", [{"role": "user", "parts": [{"text": prompt}]}], model=model
+        out = _llm_generate(
+            "",
+            [{"role": "user", "parts": [{"text": prompt}]}],
+            model=model,
+            provider=provider,
+            api_key=api_key,
         ).strip().upper()
         return "NEW" in out and "CONTINU" not in out
     except Exception as exc:  # noqa: BLE001 - best effort
@@ -692,7 +746,13 @@ def _detect_case(state: CorrectionState) -> CorrectionState:
     elif first_q is not None and first_q > 1:
         is_new = False                     # starts at "3." → clearly continues
     else:
-        is_new = _llm_is_new_case(prev, message, state.get("model"))  # ambiguous → ask the model
+        is_new = _llm_is_new_case(
+            prev,
+            message,
+            state.get("model"),
+            state.get("provider"),
+            state.get("api_key"),
+        )  # ambiguous → ask the model
 
     if is_new:
         new_context = leading
@@ -773,6 +833,8 @@ def _generate(state: CorrectionState) -> CorrectionState:
     """Correct the pasted question(s). Web-search → markdown; else → question list."""
     use_web_search = bool(state.get("use_web_search"))
     model = state.get("model")
+    provider = (state.get("provider") or "gemini").strip().lower() or "gemini"
+    api_key = state.get("api_key")
 
     # Ground on retrieved course material when the KB node ran.
     system_prompt = state.get("system_prompt", "")
@@ -822,7 +884,22 @@ def _generate(state: CorrectionState) -> CorrectionState:
             "proposition, dis brièvement si elle est correcte ou fausse et indique la "
             "source (avec son URL). Sois concis."
         )
-        research, sources = _gemini_grounded(research_prompt, contents, model=model)
+        if provider == "gemini":
+            research, sources = _gemini_grounded(
+                research_prompt, contents, model=model, api_key=api_key
+            )
+        else:
+            _log(
+                f"  ⚠ Google Search grounding indisponible sur {provider} — analyse approfondie directe"
+            )
+            research = _llm_generate(
+                research_prompt,
+                contents,
+                model=model,
+                provider=provider,
+                api_key=api_key,
+            )
+            sources = []
 
         # Feed the REAL grounding URLs to the structuring pass so it can cite
         # concrete links (Gemini keeps these in groundingMetadata, not the text).
@@ -883,11 +960,13 @@ def _generate(state: CorrectionState) -> CorrectionState:
                 ],
             }
         ]
-        raw = _gemini_generate(
+        raw = _llm_generate(
             struct_system,
             struct_contents,
             response_schema=QUESTIONS_RESPONSE_SCHEMA,
             model=model,
+            provider=provider,
+            api_key=api_key,
         )
         questions = _parse_questions(raw)
         if questions:
@@ -911,8 +990,13 @@ def _generate(state: CorrectionState) -> CorrectionState:
         "\n\nL'administrateur peut coller UNE ou PLUSIEURS questions à la fois. "
         "Renvoie un TABLEAU JSON avec un objet par question, dans l'ordre."
     )
-    raw = _gemini_generate(
-        system_prompt, contents, response_schema=QUESTIONS_RESPONSE_SCHEMA, model=model
+    raw = _llm_generate(
+        system_prompt,
+        contents,
+        response_schema=QUESTIONS_RESPONSE_SCHEMA,
+        model=model,
+        provider=provider,
+        api_key=api_key,
     )
     questions = _parse_questions(raw)
     if questions:
@@ -1081,13 +1165,17 @@ def _classify(state: CorrectionState) -> CorrectionState:
 
     by_id = {str(c.get("id")): c.get("name", "") for c in candidates}
     try:
-        raw = _gemini_generate(
+        raw = _llm_generate(
             system,
             [{"role": "user", "parts": [{"text": user}]}],
             response_schema=CLASSIFY_RESPONSE_SCHEMA,
             model=state.get("model"),
+            provider=state.get("provider"),
+            api_key=state.get("api_key"),
         )
-        suggestions = json.loads(raw)
+        suggestions = _extract_json(raw)
+        if not isinstance(suggestions, list):
+            suggestions = []
     except Exception as exc:  # noqa: BLE001 - classification is best-effort
         print(f"[correction_graph] classification failed: {exc}")
         suggestions = []
@@ -1145,6 +1233,8 @@ def run_correction(
     clinical_case: bool = False,
     case_context: str = "",
     model: Optional[str] = None,
+    provider: Optional[str] = None,
+    api_key: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Invoke the correction graph.
@@ -1164,6 +1254,8 @@ def run_correction(
             "clinical_case": clinical_case,
             "case_context": case_context,
             "model": model,
+            "provider": provider or "gemini",
+            "api_key": api_key or "",
         }
     )
     questions = result.get("questions") or []
@@ -1243,6 +1335,8 @@ def run_classification(
     candidate_courses: List[Dict[str, Any]] | None = None,
     allow_new_course: bool = True,
     model: Optional[str] = None,
+    provider: Optional[str] = None,
+    api_key: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Classify already-structured questions against a course catalogue in ONE call.
@@ -1255,6 +1349,8 @@ def run_classification(
             "candidate_courses": candidate_courses or [],
             "allow_new_course": allow_new_course,
             "model": model,
+            "provider": provider or "gemini",
+            "api_key": api_key or "",
         }
     )
     return {"questions": result.get("questions") or questions}
@@ -1264,6 +1360,8 @@ def run_module_classification(
     questions: List[Dict[str, Any]],
     candidate_modules: List[Dict[str, Any]] | None = None,
     model: Optional[str] = None,
+    provider: Optional[str] = None,
+    api_key: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Résidanat: pick the best-fitting MODULE (from the DB modules list) for each
@@ -1298,13 +1396,17 @@ def run_module_classification(
 
     by_id = {str(m.get("id")): m.get("name", "") for m in mods}
     try:
-        raw = _gemini_generate(
+        raw = _llm_generate(
             system,
             [{"role": "user", "parts": [{"text": user}]}],
             response_schema=CLASSIFY_RESPONSE_SCHEMA,
             model=model,
+            provider=provider,
+            api_key=api_key,
         )
-        suggestions = json.loads(raw)
+        suggestions = _extract_json(raw)
+        if not isinstance(suggestions, list):
+            suggestions = []
     except Exception as exc:  # noqa: BLE001 - classification is best-effort
         print(f"[correction_graph] module classification failed: {exc}")
         suggestions = []

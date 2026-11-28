@@ -105,8 +105,26 @@ class ChatCorrectionRequest(BaseModel):
     clinicalCase: bool = False
     caseContext: str = ""
     examId: int | None = None
-    # Gemini model id (from z_api's global setting); env fallback if absent
+    # Active model id + provider/key (from z_api ProviderQcm); env fallback if absent
     model: str | None = None
+    provider: str | None = None
+    apiKey: str | None = None
+
+
+def _sanitize_error_detail(prefix: str, exc: Exception) -> str:
+    """Return a concise, secret-redacted upstream error string for HTTPException."""
+    raw = str(exc).strip()
+    redacted = re.sub(r"sk-(?:ant-|proj-|or-)?[A-Za-z0-9_-]{8,}", "sk-***", raw)
+    redacted = re.sub(r"AIza[A-Za-z0-9_-]{8,}", "AIza***", redacted)
+    redacted = re.sub(r"AQ\.[A-Za-z0-9_.-]{8,}", "AQ.***", redacted)
+    redacted = re.sub(r"gsk_[A-Za-z0-9_-]{8,}", "gsk_***", redacted)
+    redacted = re.sub(r"([?&](?:api_?)?key=)[^&\s\"']+", r"\1***", redacted, flags=re.I)
+    redacted = re.sub(r"(Bearer\s+)[A-Za-z0-9_.-]{8,}", r"\1***", redacted, flags=re.I)
+    if not redacted:
+        return prefix
+    if len(redacted) > 280:
+        redacted = redacted[:277] + "..."
+    return f"{prefix}: {redacted}"
 
 
 @app.post("/chat/correction")
@@ -132,10 +150,13 @@ def chat_correction(req: ChatCorrectionRequest):
             clinical_case=req.clinicalCase,
             case_context=req.caseContext,
             model=req.model,
+            provider=req.provider,
+            api_key=req.apiKey,
         )
     except Exception as exc:
-        print(f"[chat/correction] failed: {exc}")
-        raise HTTPException(status_code=502, detail="AI pipeline failed") from exc
+        safe_msg = _sanitize_error_detail("AI pipeline failed", exc)
+        print(f"[chat/correction] failed: {safe_msg}")
+        raise HTTPException(status_code=502, detail=safe_msg) from exc
 
 
 class ClassifyRequest(BaseModel):
@@ -146,6 +167,8 @@ class ClassifyRequest(BaseModel):
     # False for residanat: pick existing ids only, never invent a course name
     allowNewCourse: bool = True
     model: str | None = None
+    provider: str | None = None
+    apiKey: str | None = None
 
 
 @app.post("/classify")
@@ -163,10 +186,13 @@ def classify(req: ClassifyRequest):
             candidate_courses=req.candidateCourses,
             allow_new_course=req.allowNewCourse,
             model=req.model,
+            provider=req.provider,
+            api_key=req.apiKey,
         )
     except Exception as exc:
-        print(f"[classify] failed: {exc}")
-        raise HTTPException(status_code=502, detail="Classification failed") from exc
+        safe_msg = _sanitize_error_detail("Classification failed", exc)
+        print(f"[classify] failed: {safe_msg}")
+        raise HTTPException(status_code=502, detail=safe_msg) from exc
 
 
 class TranslateRequest(BaseModel):
@@ -175,6 +201,8 @@ class TranslateRequest(BaseModel):
     question: dict
     language: str = "en"
     model: str | None = None
+    provider: str | None = None
+    apiKey: str | None = None
     # FR→EN pairs, ALREADY filtered by z_api to those present in this question.
     glossary: list[dict] = []
 
@@ -198,10 +226,13 @@ def translate(req: TranslateRequest):
             language=req.language,
             model=req.model,
             glossary=req.glossary,
+            provider=req.provider,
+            api_key=req.apiKey,
         )
     except Exception as exc:
-        print(f"[translate] failed: {exc}")
-        raise HTTPException(status_code=502, detail="Translation failed") from exc
+        safe_msg = _sanitize_error_detail("Translation failed", exc)
+        print(f"[translate] failed: {safe_msg}")
+        raise HTTPException(status_code=502, detail=safe_msg) from exc
 
 
 class ClassifyModuleRequest(BaseModel):
@@ -210,6 +241,8 @@ class ClassifyModuleRequest(BaseModel):
     # Module catalogue — [{id, name, group?}] (group = "année")
     candidateModules: list[dict] = []
     model: str | None = None
+    provider: str | None = None
+    apiKey: str | None = None
 
 
 @app.post("/classify-module")
@@ -226,10 +259,13 @@ def classify_module(req: ClassifyModuleRequest):
             questions=req.questions,
             candidate_modules=req.candidateModules,
             model=req.model,
+            provider=req.provider,
+            api_key=req.apiKey,
         )
     except Exception as exc:
-        print(f"[classify-module] failed: {exc}")
-        raise HTTPException(status_code=502, detail="Module classification failed") from exc
+        safe_msg = _sanitize_error_detail("Module classification failed", exc)
+        print(f"[classify-module] failed: {safe_msg}")
+        raise HTTPException(status_code=502, detail=safe_msg) from exc
 
 
 # ─── Knowledge Base RAG ingestion (Part 6.2) ────────────────────────────

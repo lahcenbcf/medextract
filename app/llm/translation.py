@@ -8,7 +8,13 @@ as medical English written for medical students.
 
 from typing import Any, Dict, List, Optional
 
-from app.llm.correction_graph import _field, _gemini_generate, _log, _rule
+from app.llm.correction_graph import (
+    _extract_json,
+    _field,
+    _llm_generate,
+    _log,
+    _rule,
+)
 
 import json
 import logging
@@ -149,6 +155,8 @@ def translate_question(
     language: str = "en",
     model: Optional[str] = None,
     glossary: Optional[List[Dict[str, Any]]] = None,
+    provider: Optional[str] = None,
+    api_key: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Translate one question payload.
@@ -201,15 +209,17 @@ def translate_question(
                 "la traduction COMPLÈTE, toutes les entrées présentes, dans "
                 "l'ordre reçu.\n\n" + base_prompt
             )
-        raw = _gemini_generate(
+        raw = _llm_generate(
             SYSTEM_PROMPT + lexicon,
             [{"role": "user", "parts": [{"text": user_prompt}]}],
             response_schema=TRANSLATION_SCHEMA,
             model=model,
+            provider=provider,
+            api_key=api_key,
         )
         if not raw or not raw.strip():
-            raise RuntimeError("Empty response from Gemini")
-        result = json.loads(raw)
+            raise RuntimeError("Empty response from LLM provider")
+        result = _extract_json(raw)
         missing = _align(payload, result)
         if missing == 0:
             break
