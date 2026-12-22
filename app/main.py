@@ -37,6 +37,18 @@ from app.llm.correction_graph import (
     run_classification,
     run_module_classification,
 )
+from app.llm.provider_client import (
+    ANTHROPIC_MODELS,
+    get_accumulated_usage,
+    start_usage_accumulator,
+)
+from app.exam_chunks import (
+    SCANNED_PDF_DETAIL,
+    build_exam_chunks,
+    clean_extracted_text,
+    count_pdf_pages,
+    is_scanned_pdf,
+)
 from app.rag.ingest import ingest_ocr_response, ingest_text, retrieve
 from app.rag.jobs import create_job, get_job, list_jobs, update_job
 from app.rag.inspector import inspect_pdf
@@ -75,18 +87,18 @@ def get_llm_models():
     """
     api_key = os.getenv("GEMINI_API_KEY", "")
     if not api_key:
-        return {"models": []}
+        return {"models": [], "anthropicModels": ANTHROPIC_MODELS}
     
     try:
         resp = requests.get(f"https://generativelanguage.googleapis.com/v1beta/models?key={api_key}", timeout=10)
         if resp.status_code == 200:
             data = resp.json().get("models", [])
             valid_models = [m["name"].replace("models/", "") for m in data if "generateContent" in m.get("supportedGenerationMethods", [])]
-            return {"models": valid_models}
+            return {"models": valid_models, "anthropicModels": ANTHROPIC_MODELS}
     except Exception as exc:
         print(f"[llm/models] failed to fetch from Gemini: {exc}")
     
-    return {"models": []}
+    return {"models": [], "anthropicModels": ANTHROPIC_MODELS}
 
 
 # ─── Correction chat (Phase 3 / 4) ──────────────────────────────────────
@@ -138,8 +150,11 @@ def chat_correction(req: ChatCorrectionRequest):
     """
     if not req.message.strip():
         raise HTTPException(status_code=400, detail="Message is required")
+    # Sum Anthropic token usage over every LLM call of THIS request (detect,
+    # generate, classify…). Request-scoped via a ContextVar.
+    start_usage_accumulator()
     try:
-        return run_correction(
+        result = run_correction(
             message=req.message,
             history=req.history,
             system_prompt=req.systemPrompt,
@@ -157,6 +172,58 @@ def chat_correction(req: ChatCorrectionRequest):
         safe_msg = _sanitize_error_detail("AI pipeline failed", exc)
         print(f"[chat/correction] failed: {safe_msg}")
         raise HTTPException(status_code=502, detail=safe_msg) from exc
+    # {input_tokens, output_tokens, cache_read_input_tokens,
+    #  cache_creation_input_tokens, model, calls} for provider "anthropic";
+    # null for the other providers (not measured).
+    is_anthropic = (req.provider or "").strip().lower() == "anthropic"
+    result["usage"] = get_accumulated_usage() if is_anthropic else None
+    return result
+
+
+# ─── Whole-exam correction: native text → chunks of whole questions ─────
+@app.post("/exam/chunks")
+def exam_chunks(
+    file: UploadFile = File(...),
+    maxQuestions: int = Form(default=8),
+):
+    """
+    Split an uploaded exam (.pdf / .docx) into chunks of WHOLE questions for
+    automatic correction. Native text extraction only — no OCR, no paid call.
+
+    200 → {"method": "native", "pages": int|null, "chars": int,
+           "questions": int, "chunks": [str], "warnings": [str]}
+    422 → PDF without a usable text layer (scanned).
+    """
+    name = (file.filename or "").lower()
+    ext = name.rsplit(".", 1)[-1] if "." in name else ""
+    if ext not in ("pdf", "docx"):
+        raise HTTPException(status_code=400, detail=f"Unsupported file type: .{ext}")
+    max_q = max(1, min(int(maxQuestions or 8), 50))
+    data = file.file.read()
+    try:
+        if ext == "pdf":
+            raw, _ = extract_pdf(data)
+            pages: int | None = count_pdf_pages(raw)
+        else:
+            raw, _ = extract_docx(data)
+            pages = None  # a .docx has no pages
+    except Exception as exc:
+        print(f"[exam/chunks] extraction failed: {exc}")
+        raise HTTPException(status_code=422, detail=f"Lecture du fichier impossible : {exc}")
+    text = clean_extracted_text(raw)
+    if ext == "pdf" and is_scanned_pdf(len(text), pages):
+        raise HTTPException(status_code=422, detail=SCANNED_PDF_DETAIL)
+    if not text.strip():
+        raise HTTPException(status_code=422, detail="Aucun texte extractible du document.")
+    out = build_exam_chunks(text, max_questions=max_q)
+    return {
+        "method": "native",
+        "pages": pages,
+        "chars": len(text),
+        "questions": out["questions"],
+        "chunks": out["chunks"],
+        "warnings": out["warnings"],
+    }
 
 
 class ClassifyRequest(BaseModel):

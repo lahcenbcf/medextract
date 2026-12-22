@@ -148,13 +148,15 @@ class CorrectionQuestion(BaseModel):
     choices: List[CorrectionChoice] = Field(default_factory=list)
     propositions: List[CorrectionChoice] | None = None
     correctAnswers: str = ""
-    # Reviewer-facing ALERTS only ("⚠️ CONFLIT CLÉ", "⚠️ AMBIGUË"…) — the
+    # Reviewer-facing ALERTS only ("⚠️ CONFLIT CORRIGÉ", "⚠️ AMBIGUË",
+    # "⚠️ INCERTAIN", "⚠️ TEXTE"; legacy "⚠️ CONFLIT CLÉ" still accepted) — the
     # per-option commentary lives on each choice, the student-facing recap in
     # `globalComment`.
     explanation: str = ""
-    # Student-facing recap of the whole question. Any comparative table is
-    # emitted as MARKDOWN and converted to HTML at the display boundary
-    # (NoblesQcm/lib/html.ts) — HTML here would cost tokens for nothing.
+    # Student-facing revision sheet for the whole question, in HTML as the
+    # house system prompt (z_api) specifies: <p data-combinaison> (K-type),
+    # <p data-titre>, <div data-cle>, <ul>, <div data-piege>. Passed through
+    # untouched — never stripped or converted here.
     globalComment: str = ""
     # Clinical case: the shared/preceding context for THIS question (patient
     # intro, new lab results…) — empty for a standalone question — and the
@@ -228,8 +230,7 @@ QUESTION_RESPONSE_SCHEMA: Dict[str, Any] = {
         "correctAnswers": {"type": "STRING"},
         # Reviewer alerts only; the per-option commentary is on each choice.
         "explanation": {"type": "STRING"},
-        # Student-facing recap. Comparative tables are Markdown (converted to HTML
-        # for display); see toDisplayHtml in NoblesQcm/lib/html.ts.
+        # Student-facing revision sheet, HTML per the house system prompt.
         "globalComment": {"type": "STRING"},
         "caseDescription": {"type": "STRING"},
         "caseIndex": {"type": "INTEGER", "nullable": True},
@@ -911,28 +912,36 @@ def _generate(state: CorrectionState) -> CorrectionState:
         struct_system = system_prompt + (
             "\n\nStructure l'analyse fournie en objets question JSON. CHAQUE option "
             "porte SA PROPRE explication dans SON champ « explanation » : pourquoi "
-            "CETTE option est vraie ou fausse. Ne produis PAS de commentaire global — "
-            "le champ « explanation » au niveau de la question reste VIDE (\"\"). "
+            "CETTE option est vraie ou fausse. Ne mets PAS de commentaire général dans "
+            "le champ « explanation » au niveau de la question (réservé aux alertes, "
+            "voir plus bas) : la synthèse va dans « globalComment ». "
             "Pour une question à choix composés (K-type), l'explication se place sur "
             "CHAQUE SOUS-PROPOSITION NUMÉROTÉE de « choices » (1, 2, 3…) : pourquoi CE "
             "point précis est vrai ou faux. Les combinaisons lettrées de "
             "« propositions » (« A. 1+2 ») ne portent AUCUNE explication — laisse leur "
             "champ « explanation » VIDE (\"\"), elles ne font qu'assembler des "
             "sous-propositions déjà justifiées. "
-            "Chaque explication fait 2 à 4 phrases et contient TOUJOURS l'élément "
-            "discriminant : le chiffre, le seuil, le critère ou le mécanisme qui permet "
-            "de trancher. Pas de paraphrase de l'option, pas de justification "
-            "circulaire. "
-            "Renseigne aussi « globalComment » : une SYNTHÈSE pédagogique destinée à "
-            "l'étudiant (affichée après sa réponse) — le raisonnement qui permet de "
-            "trancher, et si c'est pertinent un petit tableau comparatif en MARKDOWN "
-            "(ligne d'en-tête « | Critère | A | B | », puis « |---|---|---| », puis les "
-            "lignes de données). N'utilise JAMAIS de balises HTML : elles sont "
-            "converties automatiquement à l'affichage. "
-            "N'y recopie pas les explications option par option. "
-            "Laisse-le vide (\"\") si la question ne s'y prête pas. Le champ "
-            "« explanation » au niveau de la question reste réservé aux ALERTES "
-            "(« ⚠️ CONFLIT CLÉ : », « ⚠️ AMBIGUË : », « ⚠️ INCERTAIN : », « ⚠️ TEXTE : ») "
+            # Format of each explanation and of globalComment: the house system
+            # prompt sent by z_api is authoritative (one-line HTML starting with
+            # a coloured « Vrai. » / « Faux. » span; globalComment as an HTML
+            # revision sheet). Nothing here may contradict it — no Markdown rule,
+            # no "no HTML" rule, no ✅/❌ prefixes.
+            "Le FORMAT de chaque « explanation » et de « globalComment » est celui "
+            "défini plus haut dans ce prompt système : il PRIME sur toute autre "
+            "consigne. Le HTML y est autorisé et attendu. Chaque explication d'option "
+            "tient en une ligne HTML qui commence par "
+            "<span style=\"color:#16a34a;font-weight:700\">Vrai.</span> ou "
+            "<span style=\"color:#dc2626;font-weight:700\">Faux.</span> et contient "
+            "TOUJOURS l'élément discriminant (chiffre, seuil, critère ou mécanisme) ; "
+            "pas de paraphrase de l'option, pas de justification circulaire. "
+            "Renseigne aussi « globalComment » : la fiche de révision HTML destinée à "
+            "l'étudiant (affichée après sa réponse), au format "
+            "<p data-titre>…</p><div data-cle>…</div><ul>…</ul><div data-piege>…</div>, "
+            "précédée de <p data-combinaison>…</p> pour une question K-type. "
+            "Pas de Markdown. N'y recopie pas les explications option par option. "
+            "Le champ « explanation » au niveau de la question reste réservé aux ALERTES "
+            "(« ⚠️ CONFLIT CORRIGÉ : », « ⚠️ AMBIGUË : », « ⚠️ INCERTAIN : », "
+            "« ⚠️ TEXTE : » ; l'ancien « ⚠️ CONFLIT CLÉ : » reste accepté) "
             "et vaut \"\" s'il n'y a rien à signaler. "
             # No source line, and no `source` field either. Grounded search
             # returned URLs too generic to be worth reading — a publisher's home

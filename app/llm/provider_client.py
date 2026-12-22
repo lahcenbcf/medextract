@@ -7,9 +7,11 @@ while keeping Gemini responseSchema inputs and JSON output shapes uniform for ca
 
 from __future__ import annotations
 
+import contextvars
 import json
 import os
 import re
+import threading
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 
@@ -112,6 +114,103 @@ def _unwrap_json_payload(raw_text: str, wrapped: bool) -> str:
     return raw_text
 
 
+# ─── Anthropic ─────────────────────────────────────────────────────────
+DEFAULT_ANTHROPIC_MODEL = "claude-opus-5-5"
+
+# Model ids offered to the UI, best first. Never date-suffixed.
+ANTHROPIC_MODELS: List[str] = [
+    "claude-opus-5-5",
+    "claude-fable-5-2",
+    "claude-sonnet-5-5",
+    "claude-haiku-5-5",
+]
+
+# Models that reject temperature/top_p/top_k and forced tool_choice (400), and
+# take adaptive thinking. Older ids (claude-3…, claude-sonnet-4…, claude-haiku-4…)
+# keep the legacy request shape.
+_MODERN_ANTHROPIC_PREFIXES: Tuple[str, ...] = (
+    "claude-opus-5",
+    "claude-fable-5",
+    "claude-sonnet-5",
+    "claude-haiku-5",
+    "claude-opus-4-7",
+    "claude-opus-4-8",
+)
+
+_STRUCTURED_TOOL_NAME = "emit_structured_output"
+
+
+def _is_modern_anthropic(model: str) -> bool:
+    return (model or "").strip().lower().startswith(_MODERN_ANTHROPIC_PREFIXES)
+
+
+# Token usage of the most recent Anthropic call made on this thread. Kept out
+# of the `-> str` return so no existing caller changes.
+_usage_local = threading.local()
+
+# Request-scoped running total. A ContextVar holding a MUTABLE dict: LangGraph /
+# FastAPI copy the context into worker threads, and the copy still points at
+# the same dict, so calls made on any of those threads add to one total.
+_usage_accumulator: contextvars.ContextVar[Optional[Dict[str, Any]]] = contextvars.ContextVar(
+    "anthropic_usage_accumulator", default=None
+)
+_usage_lock = threading.Lock()
+
+_USAGE_FIELDS = (
+    "input_tokens",
+    "output_tokens",
+    "cache_read_input_tokens",
+    "cache_creation_input_tokens",
+)
+
+
+def _empty_usage(model: Optional[str] = None) -> Dict[str, Any]:
+    out: Dict[str, Any] = {k: 0 for k in _USAGE_FIELDS}
+    out["model"] = model
+    return out
+
+
+def get_last_usage() -> Optional[Dict[str, Any]]:
+    """Usage of the last Anthropic call on this thread (None if none yet)."""
+    usage = getattr(_usage_local, "usage", None)
+    return dict(usage) if usage else None
+
+
+def start_usage_accumulator() -> Dict[str, Any]:
+    """Begin summing Anthropic usage for the current request; returns the live total."""
+    acc = _empty_usage()
+    acc["calls"] = 0
+    _usage_accumulator.set(acc)
+    return acc
+
+
+def get_accumulated_usage() -> Optional[Dict[str, Any]]:
+    """Summed usage since start_usage_accumulator() (None if not started or no call)."""
+    acc = _usage_accumulator.get()
+    if not acc or not acc.get("calls"):
+        return None
+    return dict(acc)
+
+
+def _record_usage(model: str, resp: Any) -> None:
+    usage = _empty_usage(model)
+    raw = getattr(resp, "usage", None)
+    for k in _USAGE_FIELDS:
+        usage[k] = int(getattr(raw, k, 0) or 0) if raw is not None else 0
+    _usage_local.usage = usage
+    acc = _usage_accumulator.get()
+    if acc is not None:
+        with _usage_lock:
+            for k in _USAGE_FIELDS:
+                acc[k] = int(acc.get(k) or 0) + usage[k]
+            acc["calls"] = int(acc.get("calls") or 0) + 1
+            models = acc.get("model")
+            if not models:
+                acc["model"] = model
+            elif model not in str(models).split(","):
+                acc["model"] = f"{models},{model}"
+
+
 def _call_anthropic(
     system_prompt: str,
     contents: List[Dict[str, Any]],
@@ -122,46 +221,100 @@ def _call_anthropic(
 ) -> str:
     import anthropic
 
+    resolved_model = (model or DEFAULT_ANTHROPIC_MODEL).strip()
+    _usage_local.usage = None  # reset: a failed call must not report stale usage
+
     key = (api_key or os.getenv("ANTHROPIC_API_KEY", "")).strip()
     if not key:
         raise RuntimeError("ANTHROPIC_API_KEY not configured")
-    resolved_model = (model or "claude-3-5-sonnet-20241022").strip()
     client = anthropic.Anthropic(api_key=key)
     messages = contents_to_messages(contents)
+    modern = _is_modern_anthropic(resolved_model)
 
-    # Older Claude 3 models cap at 4096 output tokens; 3.5+ accept 8192+.
-    max_tokens = 4096 if re.search(r"claude-3-(opus|sonnet|haiku)-20240[23]", resolved_model) else 8192
+    effective_system = system_prompt or ""
+    if modern and response_schema is not None:
+        # Forced tool_choice is rejected by these models → steer from the prompt.
+        effective_system = (
+            f"{effective_system}\n\n"
+            f"Tu DOIS répondre en appelant l'outil « {_STRUCTURED_TOOL_NAME} » "
+            "exactement une fois, avec le résultat complet."
+        ).strip()
+
+    if modern:
+        max_tokens = 32000
+    else:
+        # Older Claude 3 models cap at 4096 output tokens; 3.5+ accept 8192+.
+        max_tokens = 4096 if re.search(r"claude-3-(opus|sonnet|haiku)-20240[23]", resolved_model) else 8192
 
     kwargs: Dict[str, Any] = {
         "model": resolved_model,
         "max_tokens": max_tokens,
         "messages": messages,
-        "temperature": 0.2,
     }
-    if system_prompt:
-        kwargs["system"] = system_prompt
+    if modern:
+        kwargs["thinking"] = {"type": "adaptive"}
+        # Opus 5.5 defaults to medium effort; corrections need the thorough setting.
+        kwargs["output_config"] = {"effort": "high"}
+    else:
+        kwargs["temperature"] = 0.2
+    if effective_system:
+        # Stable house prompt first → cacheable prefix.
+        kwargs["system"] = [
+            {
+                "type": "text",
+                "text": effective_system,
+                "cache_control": {"type": "ephemeral"},
+            }
+        ]
 
     wrapped = False
     if response_schema is not None:
         tool_schema, wrapped = _wrap_schema_if_array(response_schema)
         kwargs["tools"] = [
             {
-                "name": "emit_structured_output",
+                "name": _STRUCTURED_TOOL_NAME,
                 "description": "Return the structured JSON result strictly matching the schema.",
                 "input_schema": tool_schema,
             }
         ]
-        kwargs["tool_choice"] = {"type": "tool", "name": "emit_structured_output"}
+        kwargs["tool_choice"] = (
+            {"type": "auto"}
+            if modern
+            else {"type": "tool", "name": _STRUCTURED_TOOL_NAME}
+        )
 
-    try:
-        resp = client.messages.create(**kwargs)
-    except Exception as exc:
-        # Retry once with 4096 if model rejects 8192 max_tokens
-        if max_tokens > 4096 and "max_tokens" in str(exc).lower():
-            kwargs["max_tokens"] = 4096
+    if modern:
+        # Streaming so long answers (32k max_tokens + thinking) never hit the
+        # SDK's HTTP timeout.
+        with client.messages.stream(**kwargs) as stream:
+            resp = stream.get_final_message()
+    else:
+        try:
             resp = client.messages.create(**kwargs)
-        else:
-            raise
+        except Exception as exc:
+            # Retry once with 4096 if model rejects 8192 max_tokens
+            if max_tokens > 4096 and "max_tokens" in str(exc).lower():
+                kwargs["max_tokens"] = 4096
+                resp = client.messages.create(**kwargs)
+            else:
+                raise
+
+    _record_usage(resolved_model, resp)
+
+    stop_reason = getattr(resp, "stop_reason", None)
+    if stop_reason == "refusal":
+        details = getattr(resp, "stop_details", None)
+        category = getattr(details, "category", None) if details is not None else None
+        raise RuntimeError(
+            f"Claude ({resolved_model}) a refusé la requête"
+            + (f" (catégorie : {category})" if category else "")
+        )
+    if stop_reason == "max_tokens":
+        raise RuntimeError(
+            f"Réponse de Claude ({resolved_model}) tronquée : limite de "
+            f"{kwargs['max_tokens']} tokens de sortie atteinte. Envoyez moins de "
+            "questions par requête."
+        )
 
     if response_schema is not None:
         for block in getattr(resp, "content", []) or []:
@@ -171,6 +324,8 @@ def _call_anthropic(
                     return json.dumps(payload["items"], ensure_ascii=False)
                 return json.dumps(payload, ensure_ascii=False)
 
+    # No tool call (tool_choice auto) or plain text request → text, parsed as
+    # JSON by the caller; unwrap {"items": [...]} if the schema was wrapped.
     parts: List[str] = []
     for block in getattr(resp, "content", []) or []:
         if getattr(block, "type", None) == "text":
