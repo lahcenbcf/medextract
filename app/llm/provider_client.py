@@ -218,6 +218,7 @@ def _call_anthropic(
     api_key: str,
     model: Optional[str] = None,
     response_schema: Optional[Dict[str, Any]] = None,
+    effort: str = "high",
 ) -> str:
     import anthropic
 
@@ -254,7 +255,8 @@ def _call_anthropic(
     if modern:
         kwargs["thinking"] = {"type": "adaptive"}
         # Opus 5.5 defaults to medium effort; corrections need the thorough setting.
-        kwargs["output_config"] = {"effort": "high"}
+        # Light jobs (exam cutting) pass effort="low".
+        kwargs["output_config"] = {"effort": effort or "high"}
     else:
         kwargs["temperature"] = 0.2
     if effective_system:

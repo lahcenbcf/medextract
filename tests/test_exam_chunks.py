@@ -194,6 +194,163 @@ class FallbackTest(unittest.TestCase):
         self.assertEqual("".join(out["chunks"]).count("Texte libre"), 600)
 
 
+def _unnumbered_question(k: int, stem: str = "Concernant le diabète") -> str:
+    return (
+        f"{stem} (énoncé {k}), quelle est la bonne réponse ?\n"
+        "A. Proposition alpha\n"
+        "B. Proposition beta\n"
+        "C. Proposition gamma\n"
+        "D. Proposition delta\n"
+        "E. Aucune réponse juste\n"
+    )
+
+
+def _fake_model(spec):
+    """boundary_fn returning items for lines whose text matches; spec is a list of
+    (predicate(line_text) -> bool, kind, n, case)."""
+    calls = []
+
+    def fn(window_text: str):
+        calls.append(window_text)
+        items = []
+        for row in window_text.split("\n"):
+            num, _, line = row.partition(": ")
+            ln = int(num[1:])
+            for pred, kind, n, case in spec:
+                if pred(line):
+                    items.append({"start": ln, "kind": kind, "n": n(line) if callable(n) else n, "case": case})
+                    break
+        return {"items": items}
+
+    fn.calls = calls
+    return fn
+
+
+class ModelCutTest(unittest.TestCase):
+    def test_model_boundaries_on_unnumbered_text(self):
+        text = "Examen de diabétologie\n\n" + "\n".join(_unnumbered_question(k) for k in range(1, 11))
+        rules = build_exam_chunks(text, max_questions=4)
+        self.assertEqual(rules["cutBy"], "rules")
+        self.assertTrue(any("taille" in w for w in rules["warnings"]))
+        fn = _fake_model([(lambda l: l.startswith("Concernant"), "question", None, None),
+                          (lambda l: l.startswith("Examen"), "other", None, None)])
+        out = build_exam_chunks(text, max_questions=4, boundary_fn=fn)
+        self.assertEqual(out["cutBy"], "model")
+        self.assertEqual(out["questions"], 10)
+        self.assertEqual(len(out["chunks"]), 3)  # 4 + 4 + 2
+        self.assertTrue(out["chunks"][0].startswith("Examen de diabétologie"))
+        self.assertIn("(énoncé 4)", out["chunks"][0])
+        self.assertNotIn("(énoncé 5)", out["chunks"][0])
+        self.assertTrue(out["chunks"][1].startswith("Concernant le diabète (énoncé 5)"))
+        for c in out["chunks"]:
+            self.assertTrue(c.rstrip().endswith("E. Aucune réponse juste"))
+        self.assertEqual(out["warnings"], [])
+        self.assertTrue(fn.calls[0].startswith("L1: Examen de diabétologie"))
+
+    def test_case_with_three_questions_stays_together(self):
+        intro = CASE_INTRO.replace("Cas clinique n°1\n", "")
+        text = (
+            "\n".join(_unnumbered_question(k) for k in range(1, 4))
+            + f"\n{intro}\n\n"
+            + "\n".join(_unnumbered_question(k, "Dans ce cas") for k in range(4, 7))
+        )
+        fn = _fake_model([
+            (lambda l: l.startswith("Mme B."), "case", None, "c1"),
+            (lambda l: l.startswith("Dans ce cas"), "question", None, "c1"),
+            (lambda l: l.startswith("Concernant"), "question", None, None),
+        ])
+        out = build_exam_chunks(text, max_questions=4, boundary_fn=fn)
+        self.assertEqual(out["cutBy"], "model")
+        self.assertEqual(out["questions"], 6)
+        case_chunks = [c for c in out["chunks"] if "Mme B., 54 ans" in c]
+        self.assertEqual(len(case_chunks), 1)
+        self.assertTrue(case_chunks[0].startswith("Mme B., 54 ans"))
+        for k in range(4, 7):
+            self.assertIn(f"Dans ce cas (énoncé {k})", case_chunks[0])
+        self.assertNotIn("Concernant", case_chunks[0])
+
+    def test_single_question_case(self):
+        intro = CASE_INTRO.replace("Cas clinique n°1\n", "")
+        text = (
+            "\n".join(_unnumbered_question(k) for k in range(1, 4))
+            + f"\n{intro}\n\n" + _unnumbered_question(4, "Dans ce cas") + "\n"
+            + "\n".join(_unnumbered_question(k) for k in range(5, 7))
+        )
+        fn = _fake_model([
+            (lambda l: l.startswith("Mme B."), "case", None, "c1"),
+            (lambda l: l.startswith("Dans ce cas"), "question", None, "c1"),
+            (lambda l: l.startswith("Concernant"), "question", None, None),
+        ])
+        out = build_exam_chunks(text, max_questions=3, boundary_fn=fn)
+        self.assertEqual(out["questions"], 6)
+        case_chunk = next(c for c in out["chunks"] if "Mme B., 54 ans" in c)
+        self.assertIn("Dans ce cas (énoncé 4)", case_chunk)
+        # the intro is not left at the end of the previous question's chunk
+        self.assertTrue(case_chunk.startswith("Mme B., 54 ans"))
+        self.assertEqual(sum("Mme B., 54 ans" in c for c in out["chunks"]), 1)
+
+    def test_invalid_model_output_falls_back_to_rules(self):
+        text = "\n".join(_question(i) for i in range(1, 11))
+        # Too few questions vs the 10 found by the rules.
+        fn = _fake_model([(lambda l: l.startswith("1. ") or l.startswith("2. "), "question", None, None)])
+        out = build_exam_chunks(text, max_questions=5, boundary_fn=fn)
+        self.assertEqual(out["cutBy"], "rules")
+        self.assertEqual(out["questions"], 10)
+        self.assertIn("Découpage par le modèle indisponible : règles de numérotation utilisées.", out["warnings"])
+        # Out-of-range line number.
+        out = build_exam_chunks(text, max_questions=5, boundary_fn=lambda t: {"items": [{"start": 9999, "kind": "question"}]})
+        self.assertEqual(out["cutBy"], "rules")
+        # Not JSON at all.
+        out = build_exam_chunks(text, max_questions=5, boundary_fn=lambda t: "désolé, je ne peux pas")
+        self.assertEqual(out["cutBy"], "rules")
+        self.assertEqual(len(out["chunks"]), 2)
+
+    def test_raising_boundary_fn_falls_back_to_rules(self):
+        text = "\n".join(_question(i) for i in range(1, 7))
+
+        def boom(_t):
+            raise RuntimeError("API down")
+
+        out = build_exam_chunks(text, max_questions=3, boundary_fn=boom)
+        self.assertEqual(out["cutBy"], "rules")
+        self.assertEqual(out["questions"], 6)
+        self.assertEqual(len(out["chunks"]), 2)
+        self.assertTrue(any("modèle indisponible" in w for w in out["warnings"]))
+        self.assertIn("API down", out["cutError"])
+
+    def test_key_mapped_from_model_numbers(self):
+        qs = "\n".join(_question(i) for i in range(1, 7))
+        key = "Réponses :\n1 A\n2 BD\n3 C\n4 E\n5 B\n6 D"
+        fn = _fake_model([(lambda l: l[:1].isdigit() and ". Concernant" in l, "question",
+                           lambda l: int(l.split(".")[0]), None)])
+        out = build_exam_chunks(f"{qs}\n\n{key}", max_questions=3, boundary_fn=fn)
+        self.assertEqual(out["cutBy"], "model")
+        self.assertEqual(len(out["chunks"]), 2)
+        first, second = out["chunks"]
+        self.assertIn(KEY_HEADER_LINE, first)
+        self.assertIn("2 : BD", first)
+        self.assertNotIn("4 : E", first)
+        self.assertIn("6 : D", second)
+        self.assertNotIn("Réponses :", first)
+        # Without printed numbers the whole key goes to every chunk.
+        fn2 = _fake_model([(lambda l: ". Concernant" in l, "question", None, None)])
+        out2 = build_exam_chunks(f"{qs}\n\n{key}", max_questions=3, boundary_fn=fn2)
+        self.assertEqual(out2["cutBy"], "model")
+        for c in out2["chunks"]:
+            self.assertIn("6 D", c)
+
+    def test_long_document_is_windowed_and_merged(self):
+        text = "\n".join(_unnumbered_question(k) for k in range(1, 121))  # 720 lines
+        fn = _fake_model([(lambda l: l.startswith("Concernant"), "question", None, None)])
+        out = build_exam_chunks(text, max_questions=8, boundary_fn=fn)
+        self.assertEqual(out["cutBy"], "model")
+        self.assertEqual(out["questions"], 120)
+        self.assertEqual(len(fn.calls), 2)
+        self.assertLessEqual(len(fn.calls[0].split("\n")), 400)
+        self.assertTrue(fn.calls[1].startswith("L371: "))
+        self.assertEqual("".join(out["chunks"]).count("Concernant le diabète"), 120)
+
+
 class HelpersTest(unittest.TestCase):
     def test_clean_markers_and_pages(self):
         raw = "<!--loc:page=1-->\n1. Q\n[[IMG_3]]\n<!--loc:page=2-->\nA. x"

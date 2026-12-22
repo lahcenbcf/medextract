@@ -21,12 +21,20 @@ Pipeline:
                              it exceeds MAX_CHUNK_CHARS (then the intro is
                              repeated at the top of the continuation).
   6. fewer than 3 questions → size-based fallback (~6,000 chars at blank lines).
+
+Optional model cutting (build_exam_chunks(..., boundary_fn=…)): steps 3–4 are
+replaced by a small model that returns LINE NUMBERS only (question / case /
+other starts) for the numbered lines of the body; the code cuts the original
+text and feeds the same packer (step 5) and answer-key mapping. The LLM call is
+injected by app/main.py, so this module stays network-free. Any failure or
+implausible answer → rules path + MODEL_FALLBACK_WARNING.
 """
 
 from __future__ import annotations
 
+import json
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 MAX_CHUNK_CHARS = 14000
 FALLBACK_CHUNK_CHARS = 6000
@@ -333,10 +341,11 @@ class _Packer:
         self._parts, self._nums, self._count, self._chars = [], [], 0, 0
 
     def _add(self, text: str, nums: List[int], count: int) -> None:
-        self._parts.append(text)
+        if text:  # a case cut by the model may have no separate intro
+            self._parts.append(text)
+            self._chars += len(text) + 2
         self._nums.extend(nums)
         self._count += count
-        self._chars += len(text) + 2
 
     def add_question(self, q: Dict[str, Any]) -> None:
         count = 1 if q.get("num") is not None else 0
@@ -367,7 +376,8 @@ class _Packer:
         for q in qs:
             if self._count > 0 and self._chars + len(q["text"]) > self.max_chars:
                 self.flush()
-                self._add(f"{CONTINUATION_PREFIX}\n{intro}", [], 0)
+                if intro:
+                    self._add(f"{CONTINUATION_PREFIX}\n{intro}", [], 0)
             self._add(q["text"], [q["num"]], 1)
         self.flush()
 
@@ -401,16 +411,361 @@ def size_chunks(text: str, target: int = FALLBACK_CHUNK_CHARS) -> List[str]:
     return chunks
 
 
+
+# ─── Model-based cutting (boundaries only — the code cuts) ──────────────
+MODEL_WINDOW_LINES = 400
+MODEL_WINDOW_OVERLAP = 30
+MODEL_MIN_SHARE_OF_RULES = 0.6
+MODEL_FALLBACK_WARNING = (
+    "Découpage par le modèle indisponible : règles de numérotation utilisées."
+)
+DEFAULT_CUT_MODEL = "claude-haiku-5-5"
+
+CUT_SYSTEM_PROMPT = """Tu repères les limites des questions dans le texte d'un examen de médecine (QCM / QCS, souvent avec des cas cliniques).
+
+Le texte t'est donné ligne par ligne, chaque ligne précédée de son numéro : « L12: … ». Tu renvoies UNIQUEMENT des numéros de ligne, JAMAIS de texte : ne recopie, ne corrige et ne reformule rien.
+
+Renvoie un objet JSON {"items": [...]}, un élément par début de bloc, dans l'ordre du document :
+- {"start": <numéro de ligne>, "kind": "question", "n": <numéro de la question tel qu'imprimé, ou null>, "case": <identifiant du cas ou null>} : première ligne de chaque question (son énoncé).
+- {"start": <numéro de ligne>, "kind": "case", "n": null, "case": "<identifiant>"} : première ligne de l'énoncé d'un cas clinique (vignette patient, « Cas clinique », « Dossier », énoncé commun à plusieurs questions, ou nouvelles données apportées au milieu d'un cas). Toutes les questions qui dépendent de cette vignette portent le MÊME identifiant « case », qu'il y ait une seule question ou plusieurs. Des nouvelles données au milieu d'un cas reprennent l'identifiant du cas en cours.
+- {"start": <numéro de ligne>, "kind": "other", "n": null, "case": null} : en-tête, consigne, pied de page ou titre qui n'appartient à aucune question.
+
+Règles :
+- Une ligne de proposition, lettrée ou numérotée (« A. », « B) », « a- », ou « 1. » dans la liste d'énoncés d'une question de type K), n'est JAMAIS un début de question.
+- Une question de type K (énoncés numérotés 1, 2, 3… suivis de combinaisons lettrées comme « A. 1+2 », « B. 1+3 ») est UNE SEULE question : un seul élément, à la ligne de son énoncé.
+- Les sous-questions d'un cas clinique sont des questions distinctes : un élément « question » chacune, avec l'identifiant du cas.
+- Une question sans cas clinique a "case": null.
+- Ne saute aucune question. N'invente aucun numéro de ligne absent du texte.
+- Le texte peut être un extrait d'un document plus long : il peut commencer ou finir au milieu d'une question ; ne signale que les débuts que tu vois."""
+
+CUT_RESPONSE_SCHEMA: Dict[str, Any] = {
+    "type": "OBJECT",
+    "properties": {
+        "items": {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "properties": {
+                    "start": {"type": "INTEGER"},
+                    "kind": {"type": "STRING", "enum": ["question", "case", "other"]},
+                    "n": {"type": "INTEGER", "nullable": True},
+                    "case": {"type": "STRING", "nullable": True},
+                },
+                "required": ["start", "kind"],
+            },
+        }
+    },
+    "required": ["items"],
+}
+
+# boundary_fn(numbered_window_text) -> {"items": [...]} (dict, list or JSON string)
+BoundaryFn = Callable[[str], Any]
+
+_KIND_RANK = {"question": 3, "case": 2, "other": 1}
+
+
+class ModelCutError(ValueError):
+    """The model's boundaries are unusable → rules fallback."""
+
+
+def _windows(total: int, size: int = MODEL_WINDOW_LINES, overlap: int = MODEL_WINDOW_OVERLAP) -> List[Tuple[int, int]]:
+    """1-based inclusive line windows of at most `size` lines, `overlap` shared."""
+    if total <= size:
+        return [(1, total)]
+    out: List[Tuple[int, int]] = []
+    s = 1
+    while True:
+        e = min(s + size - 1, total)
+        out.append((s, e))
+        if e >= total:
+            return out
+        s = e - overlap + 1
+
+
+def _as_int(value: Any) -> Optional[int]:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    if isinstance(value, str) and value.strip().isdigit():
+        return int(value.strip())
+    return None
+
+
+def _parse_model_payload(raw: Any) -> List[Any]:
+    if isinstance(raw, str):
+        s = raw.strip()
+        s = re.sub(r"^```[a-zA-Z]*\s*", "", s)
+        s = re.sub(r"\s*```$", "", s).strip()
+        try:
+            raw = json.loads(s)
+        except Exception:
+            m = re.search(r"\{.*\}", s, re.S)
+            if not m:
+                raise ModelCutError("réponse non JSON")
+            try:
+                raw = json.loads(m.group(0))
+            except Exception as exc:
+                raise ModelCutError("réponse non JSON") from exc
+    if isinstance(raw, dict):
+        raw = raw.get("items")
+    if not isinstance(raw, list):
+        raise ModelCutError("pas de liste « items »")
+    return raw
+
+
+def _merge_item(old: Optional[Dict[str, Any]], new: Dict[str, Any]) -> Dict[str, Any]:
+    """Two items on the same line: the higher kind wins (question > case > other),
+    keeping a case id and a printed number from either."""
+    if old is None:
+        return new
+    win, lose = (new, old) if _KIND_RANK[new["kind"]] > _KIND_RANK[old["kind"]] else (old, new)
+    return {
+        "start": win["start"],
+        "kind": win["kind"],
+        "n": win["n"] if win["n"] is not None else lose["n"],
+        "case": win["case"] or lose["case"],
+    }
+
+
+def _collect_model_items(window_texts: List[Tuple[int, int, str]], boundary_fn: BoundaryFn) -> List[Dict[str, Any]]:
+    """Call the model per window, validate, merge by line number."""
+    merged: Dict[int, Dict[str, Any]] = {}
+    alias: Dict[str, str] = {}
+
+    def resolve(cid: Optional[str]) -> Optional[str]:
+        seen = set()
+        while cid in alias and cid not in seen:
+            seen.add(cid)
+            cid = alias[cid]
+        return cid
+
+    half = MODEL_WINDOW_OVERLAP // 2
+    last = len(window_texts) - 1
+    for w, (ws, we, text) in enumerate(window_texts):
+        lo = ws if w == 0 else ws + half
+        hi = we if w == last else we - half
+        own: Dict[int, Dict[str, Any]] = {}
+        for it in _parse_model_payload(boundary_fn(text)):
+            if not isinstance(it, dict):
+                raise ModelCutError("élément invalide")
+            start = _as_int(it.get("start"))
+            if start is None or start < ws or start > we:
+                raise ModelCutError(f"ligne hors limites : {it.get('start')!r}")
+            kind = str(it.get("kind") or "").strip().lower()
+            if kind not in _KIND_RANK:
+                kind = "other"
+            raw_case = it.get("case")
+            case = None if raw_case in (None, "") else f"w{w}:{raw_case}"
+            item = {"start": start, "kind": kind, "n": _as_int(it.get("n")), "case": case}
+            own[start] = _merge_item(own.get(start), item)
+        for start, item in own.items():
+            prev = merged.get(start)
+            if w > 0 and prev is not None and prev["case"] and item["case"]:
+                # Same line seen by two windows: one case, two local ids.
+                a, b = resolve(item["case"]), resolve(prev["case"])
+                if a != b:
+                    alias[a] = b
+            if lo <= start <= hi:
+                merged[start] = _merge_item(prev, item)
+    out = []
+    for start in sorted(merged):
+        item = dict(merged[start])
+        item["case"] = resolve(item["case"])
+        out.append(item)
+    return out
+
+
+def _validate_model_items(items: List[Dict[str, Any]], total_lines: int, rules_count: int) -> None:
+    starts = [it["start"] for it in items]
+    if any(not (1 <= s <= total_lines) for s in starts):
+        raise ModelCutError("ligne hors limites")
+    if any(b <= a for a, b in zip(starts, starts[1:])):
+        raise ModelCutError("lignes non croissantes")
+    qn = sum(1 for it in items if it["kind"] == "question")
+    min_q = 3 if rules_count >= 3 else 1
+    if qn < min_q:
+        raise ModelCutError(f"trop peu de questions ({qn})")
+    if rules_count >= 5 and qn < MODEL_MIN_SHARE_OF_RULES * rules_count:
+        raise ModelCutError(f"{qn} questions contre {rules_count} par les règles")
+
+
+def _model_units(
+    lines: List[str], line_idx: List[int], items: List[Dict[str, Any]]
+) -> Tuple[str, List[Dict[str, Any]], Dict[int, Optional[int]]]:
+    """(preamble, units, {sequence → printed number}) from the model's boundaries.
+    Units use a running sequence as "num" so the packer counts every question."""
+    preamble = _join(lines[: line_idx[items[0]["start"] - 1]])
+    units: List[Dict[str, Any]] = []
+    printed: Dict[int, Optional[int]] = {}
+    intros: Dict[str, str] = {}
+    cur: Optional[Dict[str, Any]] = None
+    seq = 0
+
+    def close() -> None:
+        nonlocal cur
+        if cur is not None:
+            units.append({"type": "case", "intro": cur["intro"], "qs": cur["qs"]})
+        cur = None
+
+    def last_question() -> Optional[Dict[str, Any]]:
+        if cur is not None and cur["qs"]:
+            return cur["qs"][-1]
+        if cur is None and units and units[-1]["type"] == "q":
+            return units[-1]
+        if cur is None and units and units[-1]["type"] == "case" and units[-1]["qs"]:
+            return units[-1]["qs"][-1]
+        return None
+
+    for i, it in enumerate(items):
+        s = line_idx[it["start"] - 1]
+        e = line_idx[items[i + 1]["start"] - 1] if i + 1 < len(items) else len(lines)
+        text = _join(lines[s:e])
+        kind, cid = it["kind"], it["case"]
+        if kind == "other":
+            q = last_question()
+            if q is not None:
+                q["text"] = f"{q['text']}\n\n{text}"
+            elif cur is not None:
+                cur["intro"] = f"{cur['intro']}\n\n{text}".strip()
+            else:
+                preamble = f"{preamble}\n\n{text}".strip()
+        elif kind == "case":
+            cid = cid or f"_case{i}"
+            if cur is not None and cur["cid"] == cid:
+                # New data given mid-case: stays inside the case, in reading order.
+                if cur["qs"]:
+                    cur["qs"][-1]["text"] = f"{cur['qs'][-1]['text']}\n\n{text}"
+                else:
+                    cur["intro"] = f"{cur['intro']}\n\n{text}".strip()
+            else:
+                close()
+                cur = {"cid": cid, "intro": text, "qs": []}
+                intros.setdefault(cid, text)
+        else:
+            seq += 1
+            printed[seq] = it["n"]
+            q = {"text": text, "num": seq}
+            if cid is None:
+                close()
+                units.append({"type": "q", **q})
+            elif cur is not None and cur["cid"] == cid:
+                cur["qs"].append(q)
+            else:
+                close()
+                intro = intros.get(cid, "")
+                if intro:  # case resumed after other questions: context repeated
+                    intro = f"{CONTINUATION_PREFIX}\n{intro}"
+                cur = {"cid": cid, "intro": intro, "qs": [q]}
+    close()
+    return preamble, units, printed
+
+
+# ─── Packing + answer key (shared by both paths) ────────────────────────
+def _pack(preamble: str, units: List[Dict[str, Any]], max_questions: int, max_chars: int) -> List[Dict[str, Any]]:
+    packer = _Packer(max_questions, max_chars)
+    for u in units:
+        if u["type"] == "case":
+            packer.add_case(u)
+        else:
+            packer.add_question(u)
+    packer.flush()
+    packed = packer.chunks
+    if preamble and packed:
+        packed[0]["text"] = f"{preamble}\n\n{packed[0]['text']}"
+    return packed
+
+
+def _attach_key(
+    packed: List[Dict[str, Any]],
+    nums: List[Optional[int]],
+    key: Dict[int, str],
+    raw_key: str,
+    warnings: List[str],
+) -> List[str]:
+    """packed[i]["nums"] and `nums` hold PRINTED question numbers (None = unknown)."""
+    if not key:
+        return [c["text"] for c in packed]
+    known = [n for n in nums if n is not None]
+    unique = bool(nums) and len(known) == len(nums) and len(known) == len(set(known))
+    covered = (sum(1 for n in known if n in key) / len(nums)) if nums else 0.0
+    if unique and covered >= 0.8:
+        texts = []
+        for c in packed:
+            entries = [f"{n} : {key[n]}" for n in c["nums"] if n is not None and n in key]
+            t = c["text"]
+            if entries:
+                t = f"{t}\n\n{KEY_HEADER_LINE}\n" + "\n".join(entries)
+            texts.append(t)
+        missing = [n for n in known if n not in key]
+        if missing:
+            warnings.append(
+                "Corrigé du document incomplet : pas de réponse pour la/les "
+                f"question(s) {', '.join(str(n) for n in missing[:20])}."
+            )
+        return texts
+    warnings.append(
+        "Corrigé détecté mais impossible à rattacher question par question "
+        "(numérotation répétée ou incomplète) : ajouté en entier à chaque morceau."
+    )
+    return [f"{c['text']}\n\n{KEY_HEADER_LINE}\n{raw_key}" for c in packed]
+
+
+def _too_long_warning(packed: List[Dict[str, Any]], max_chars: int, warnings: List[str]) -> None:
+    if any(len(c["text"]) > max_chars for c in packed):
+        warnings.append(
+            f"Au moins un morceau dépasse {max_chars} caractères (question très longue)."
+        )
+
+
+def _cut_by_model(
+    lines: List[str],
+    rules_count: int,
+    boundary_fn: BoundaryFn,
+    max_questions: int,
+    max_chars: int,
+    key: Dict[int, str],
+    raw_key: str,
+) -> Dict[str, Any]:
+    line_idx = [k for k, l in enumerate(lines) if l.strip()]
+    if not line_idx:
+        raise ModelCutError("texte vide")
+    windows = [
+        (ws, we, "\n".join(f"L{n}: {lines[line_idx[n - 1]].strip()}" for n in range(ws, we + 1)))
+        for ws, we in _windows(len(line_idx))
+    ]
+    items = _collect_model_items(windows, boundary_fn)
+    _validate_model_items(items, len(line_idx), rules_count)
+    preamble, units, printed = _model_units(lines, line_idx, items)
+    packed = _pack(preamble, units, max_questions, max_chars)
+    for c in packed:  # sequence numbers → printed numbers, for the answer key
+        c["nums"] = [printed.get(s) for s in c["nums"]]
+    warnings: List[str] = []
+    _too_long_warning(packed, max_chars, warnings)
+    seqs = sorted(printed)
+    texts = _attach_key(packed, [printed[s] for s in seqs], key, raw_key, warnings)
+    return {"questions": len(seqs), "chunks": texts, "warnings": warnings}
+
+
 # ─── Entry point ────────────────────────────────────────────────────────
 def build_exam_chunks(
     text: str,
     max_questions: int = 8,
     max_chars: int = MAX_CHUNK_CHARS,
+    boundary_fn: Optional[BoundaryFn] = None,
 ) -> Dict[str, Any]:
     """
     Split cleaned exam text into chunks of whole questions.
 
-    Returns {"questions": int, "chunks": [str], "warnings": [str]}.
+    boundary_fn (optional): called with numbered lines (« L1: … ») of the
+    question body, at most MODEL_WINDOW_LINES per call; returns the model's
+    {"items": [...]} boundaries. Any failure or implausible answer falls back
+    to the numbering rules with a warning — never an exception.
+
+    Returns {"questions": int, "chunks": [str], "warnings": [str],
+             "cutBy": "model" | "rules", "cutError": str | None}.
     """
     warnings: List[str] = []
     cleaned = clean_extracted_text(text)
@@ -418,6 +773,33 @@ def build_exam_chunks(
     lines = body.split("\n")
     starts = detect_question_starts(lines)
 
+    cut_error: Optional[str] = None
+    if boundary_fn is not None:
+        try:
+            out = _cut_by_model(lines, len(starts), boundary_fn, max_questions, max_chars, key, raw_key)
+            out["cutBy"] = "model"
+            out["cutError"] = None
+            return out
+        except Exception as exc:  # the model must never fail the request
+            cut_error = f"{type(exc).__name__}: {exc}"[:300]
+            warnings.append(MODEL_FALLBACK_WARNING)
+
+    out = _cut_by_rules(lines, starts, max_questions, max_chars, key, raw_key, warnings)
+    out["cutBy"] = "rules"
+    out["cutError"] = cut_error
+    return out
+
+
+def _cut_by_rules(
+    lines: List[str],
+    starts: List[Tuple[int, int]],
+    max_questions: int,
+    max_chars: int,
+    key: Dict[int, str],
+    raw_key: str,
+    warnings: List[str],
+) -> Dict[str, Any]:
+    body = "\n".join(lines)
     if len(starts) < 3:
         warnings.append(
             "Questions non détectées de façon fiable (moins de 3) : découpage par "
@@ -436,48 +818,7 @@ def build_exam_chunks(
         return {"questions": estimate, "chunks": chunks, "warnings": warnings}
 
     preamble, units = _build_units(lines, starts)
-    packer = _Packer(max_questions, max_chars)
-    for u in units:
-        if u["type"] == "case":
-            packer.add_case(u)
-        else:
-            packer.add_question(u)
-    packer.flush()
-    packed = packer.chunks
-    if preamble and packed:
-        packed[0]["text"] = f"{preamble}\n\n{packed[0]['text']}"
-
-    if any(len(c["text"]) > max_chars for c in packed):
-        warnings.append(
-            f"Au moins un morceau dépasse {max_chars} caractères (question très longue)."
-        )
-
-    texts: List[str]
-    if key:
-        nums = [n for _, n in starts]
-        unique = len(nums) == len(set(nums))
-        covered = sum(1 for n in nums if n in key) / len(nums)
-        if unique and covered >= 0.8:
-            texts = []
-            for c in packed:
-                entries = [f"{n} : {key[n]}" for n in c["nums"] if n in key]
-                t = c["text"]
-                if entries:
-                    t = f"{t}\n\n{KEY_HEADER_LINE}\n" + "\n".join(entries)
-                texts.append(t)
-            missing = [n for n in nums if n not in key]
-            if missing:
-                warnings.append(
-                    "Corrigé du document incomplet : pas de réponse pour la/les "
-                    f"question(s) {', '.join(str(n) for n in missing[:20])}."
-                )
-        else:
-            texts = [f"{c['text']}\n\n{KEY_HEADER_LINE}\n{raw_key}" for c in packed]
-            warnings.append(
-                "Corrigé détecté mais impossible à rattacher question par question "
-                "(numérotation répétée ou incomplète) : ajouté en entier à chaque morceau."
-            )
-    else:
-        texts = [c["text"] for c in packed]
-
+    packed = _pack(preamble, units, max_questions, max_chars)
+    _too_long_warning(packed, max_chars, warnings)
+    texts = _attach_key(packed, [n for _, n in starts], key, raw_key, warnings)
     return {"questions": len(starts), "chunks": texts, "warnings": warnings}

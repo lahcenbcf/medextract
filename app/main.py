@@ -39,10 +39,14 @@ from app.llm.correction_graph import (
 )
 from app.llm.provider_client import (
     ANTHROPIC_MODELS,
+    _call_anthropic,
     get_accumulated_usage,
     start_usage_accumulator,
 )
 from app.exam_chunks import (
+    CUT_RESPONSE_SCHEMA,
+    CUT_SYSTEM_PROMPT,
+    DEFAULT_CUT_MODEL,
     SCANNED_PDF_DETAIL,
     build_exam_chunks,
     clean_extracted_text,
@@ -185,13 +189,24 @@ def chat_correction(req: ChatCorrectionRequest):
 def exam_chunks(
     file: UploadFile = File(...),
     maxQuestions: int = Form(default=8),
+    cutProvider: str = Form(default=""),
+    cutModel: str = Form(default=""),
+    cutApiKey: str = Form(default=""),
 ):
     """
     Split an uploaded exam (.pdf / .docx) into chunks of WHOLE questions for
-    automatic correction. Native text extraction only — no OCR, no paid call.
+    automatic correction. Native text extraction only — no OCR.
+
+    Without cutProvider="anthropic" + cutApiKey: numbering rules only, no paid
+    call. With them: a small Claude model (cutModel, default claude-haiku-5-5,
+    effort low) returns question boundaries as line numbers; the text itself is
+    cut by the code. Any model failure falls back to the rules with a warning.
+    The key is never logged nor returned.
 
     200 → {"method": "native", "pages": int|null, "chars": int,
-           "questions": int, "chunks": [str], "warnings": [str]}
+           "questions": int, "chunks": [str], "warnings": [str],
+           "cutBy": "model"|"rules",
+           "cutUsage": {"input_tokens", "output_tokens", "model"}|null}
     422 → PDF without a usable text layer (scanned).
     """
     name = (file.filename or "").lower()
@@ -215,7 +230,39 @@ def exam_chunks(
         raise HTTPException(status_code=422, detail=SCANNED_PDF_DETAIL)
     if not text.strip():
         raise HTTPException(status_code=422, detail="Aucun texte extractible du document.")
-    out = build_exam_chunks(text, max_questions=max_q)
+    boundary_fn = None
+    cut_key = (cutApiKey or "").strip()
+    use_model = (cutProvider or "").strip().lower() == "anthropic" and bool(cut_key)
+    if use_model:
+        cut_model = (cutModel or "").strip() or DEFAULT_CUT_MODEL
+
+        def boundary_fn(window_text: str):
+            raw = _call_anthropic(
+                CUT_SYSTEM_PROMPT,
+                [{"role": "user", "parts": [{"text": window_text}]}],
+                api_key=cut_key,
+                model=cut_model,
+                response_schema=CUT_RESPONSE_SCHEMA,
+                effort="low",
+            )
+            return raw  # parsed and validated in exam_chunks
+
+        start_usage_accumulator()
+    out = build_exam_chunks(text, max_questions=max_q, boundary_fn=boundary_fn)
+    if out.get("cutError"):
+        print(
+            "[exam/chunks] model cut failed, rules used: "
+            + _sanitize_error_detail("cut", RuntimeError(out["cutError"]))
+        )
+    cut_usage = None
+    if use_model:
+        acc = get_accumulated_usage()
+        if acc:
+            cut_usage = {
+                "input_tokens": int(acc.get("input_tokens") or 0),
+                "output_tokens": int(acc.get("output_tokens") or 0),
+                "model": acc.get("model"),
+            }
     return {
         "method": "native",
         "pages": pages,
@@ -223,6 +270,8 @@ def exam_chunks(
         "questions": out["questions"],
         "chunks": out["chunks"],
         "warnings": out["warnings"],
+        "cutBy": out.get("cutBy", "rules"),
+        "cutUsage": cut_usage,
     }
 
 
