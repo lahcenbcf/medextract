@@ -16,7 +16,9 @@ from contextlib import asynccontextmanager
 
 import requests
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Header
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
+import threading
+from typing import List, Optional
 
 from app.extractors.docx_extractor import extract_docx
 from app.extractors.pdf_extractor import extract_pdf
@@ -40,19 +42,39 @@ from app.llm.correction_graph import (
 from app.llm.provider_client import (
     ANTHROPIC_MODELS,
     _call_anthropic,
+    anthropic_image_to_text,
     get_accumulated_usage,
+    get_last_usage,
     start_usage_accumulator,
 )
 from app.exam_chunks import (
     CUT_RESPONSE_SCHEMA,
     CUT_SYSTEM_PROMPT,
     DEFAULT_CUT_MODEL,
+    DEFAULT_READ_MODEL,
+    MAX_VISION_PAGES,
     SCANNED_PDF_DETAIL,
+    TOO_MANY_PAGES_DETAIL,
+    TRANSCRIBE_SYSTEM_PROMPT,
+    VisionReadError,
     build_exam_chunks,
+    build_scanned_exam_chunks,
+    build_text_exam_chunks,
     clean_extracted_text,
     count_pdf_pages,
+    exam_read_action,
     is_scanned_pdf,
+    read_scanned_pages,
+    scanned_pdf_action,
 )
+from app.exam_mistral import (
+    DEFAULT_READER,
+    MistralNotConfigured,
+    mistral_pages_to_read,
+    normalize_reader,
+    read_exam_pages,
+)
+from app.page_images import MAX_IMAGES, ImageInputError, images_to_pdf, render_pdf_pages
 from app.rag.ingest import ingest_ocr_response, ingest_text, retrieve
 from app.rag.jobs import create_job, get_job, list_jobs, update_job
 from app.rag.inspector import inspect_pdf
@@ -185,35 +207,70 @@ def chat_correction(req: ChatCorrectionRequest):
 
 
 # ─── Whole-exam correction: native text → chunks of whole questions ─────
-@app.post("/exam/chunks")
-def exam_chunks(
-    file: UploadFile = File(...),
-    maxQuestions: int = Form(default=8),
-    cutProvider: str = Form(default=""),
-    cutModel: str = Form(default=""),
-    cutApiKey: str = Form(default=""),
-):
-    """
-    Split an uploaded exam (.pdf / .docx) into chunks of WHOLE questions for
-    automatic correction. Native text extraction only — no OCR.
+def _boundary_fn_for(cut_provider: str, cut_model: str, cut_key: str):
+    """Claude cutting (boundaries as line numbers) when provider is anthropic
+    and a key is sent; None → numbering rules only, no paid call."""
+    if (cut_provider or "").strip().lower() != "anthropic" or not cut_key:
+        return None
+    model = (cut_model or "").strip() or DEFAULT_CUT_MODEL
 
-    Without cutProvider="anthropic" + cutApiKey: numbering rules only, no paid
-    call. With them: a small Claude model (cutModel, default claude-haiku-5-5,
-    effort low) returns question boundaries as line numbers; the text itself is
-    cut by the code. Any model failure falls back to the rules with a warning.
-    The key is never logged nor returned.
+    def boundary_fn(window_text: str):
+        return _call_anthropic(
+            CUT_SYSTEM_PROMPT,
+            [{"role": "user", "parts": [{"text": window_text}]}],
+            api_key=cut_key,
+            model=model,
+            response_schema=CUT_RESPONSE_SCHEMA,
+            effort="low",
+        )  # parsed and validated in exam_chunks
 
-    200 → {"method": "native", "pages": int|null, "chars": int,
-           "questions": int, "chunks": [str], "warnings": [str],
-           "cutBy": "model"|"rules",
-           "cutUsage": {"input_tokens", "output_tokens", "model"}|null}
-    422 → PDF without a usable text layer (scanned).
-    """
+    return boundary_fn
+
+
+def _page_reader_for(page_images: List[bytes], cut_key: str, read_model: str):
+    """(read_page(idx) -> text, usages list) for the vision transcription."""
+    usages: List[dict] = []
+    usage_lock = threading.Lock()
+
+    def read_page(idx: int) -> str:
+        try:
+            txt, usage = anthropic_image_to_text(
+                TRANSCRIBE_SYSTEM_PROMPT,
+                page_images[idx],
+                api_key=cut_key,
+                model=read_model,
+                prompt=f"Page {idx + 1} sur {len(page_images)}. Transcris cette page.",
+                media_type="image/jpeg",
+                effort="low",
+            )
+        except Exception:
+            usage = get_last_usage()  # billed even if the answer was unusable
+            if usage:
+                with usage_lock:
+                    usages.append(usage)
+            raise
+        if usage:
+            with usage_lock:
+                usages.append(usage)
+        return txt
+
+    return read_page, usages
+
+
+def _sum_read_usage(usages: List[dict], read_model: str) -> dict:
+    return {
+        "input_tokens": sum(int(u.get("input_tokens") or 0) for u in usages),
+        "output_tokens": sum(int(u.get("output_tokens") or 0) for u in usages),
+        "model": read_model,
+    }
+
+
+def _extract_upload(file: UploadFile, tag: str):
+    """(ext, data, cleaned text, pages|None) of an uploaded .pdf / .docx."""
     name = (file.filename or "").lower()
     ext = name.rsplit(".", 1)[-1] if "." in name else ""
     if ext not in ("pdf", "docx"):
         raise HTTPException(status_code=400, detail=f"Unsupported file type: .{ext}")
-    max_q = max(1, min(int(maxQuestions or 8), 50))
     data = file.file.read()
     try:
         if ext == "pdf":
@@ -223,32 +280,243 @@ def exam_chunks(
             raw, _ = extract_docx(data)
             pages = None  # a .docx has no pages
     except Exception as exc:
-        print(f"[exam/chunks] extraction failed: {exc}")
+        print(f"[{tag}] extraction failed: {exc}")
         raise HTTPException(status_code=422, detail=f"Lecture du fichier impossible : {exc}")
-    text = clean_extracted_text(raw)
-    if ext == "pdf" and is_scanned_pdf(len(text), pages):
-        raise HTTPException(status_code=422, detail=SCANNED_PDF_DETAIL)
-    if not text.strip():
-        raise HTTPException(status_code=422, detail="Aucun texte extractible du document.")
-    boundary_fn = None
+    return ext, data, clean_extracted_text(raw), pages
+
+
+def _render_scanned(data: bytes, pages: int | None, tag: str) -> List[bytes]:
+    if (pages or 0) > MAX_VISION_PAGES:
+        raise HTTPException(
+            status_code=400,
+            detail=TOO_MANY_PAGES_DETAIL.format(pages=pages, max=MAX_VISION_PAGES),
+        )
+    try:
+        return render_pdf_pages(data)
+    except Exception as exc:
+        print(f"[{tag}] page rendering failed: {type(exc).__name__}: {exc}")
+        raise HTTPException(status_code=422, detail=f"Lecture du fichier impossible : {exc}")
+
+
+def _log_read_errors(tag: str, errors: dict) -> None:
+    for n, err in sorted((errors or {}).items()):
+        print(f"[{tag}] " + _sanitize_error_detail(f"page {n} read failed", RuntimeError(err)))
+
+
+def _sonnet_read_body(data: bytes, pages: int | None, cut_key: str, read_model: str) -> dict:
+    """The Claude vision read of /exam/read (raises HTTPException 400 / 502)."""
+    page_images = _render_scanned(data, pages, "exam/read")
+    read_page, usages = _page_reader_for(page_images, cut_key, read_model)
+    try:
+        out = read_scanned_pages(len(page_images), read_page)
+    except ValueError as exc:  # too many pages
+        raise HTTPException(status_code=400, detail=str(exc))
+    except VisionReadError as exc:
+        _log_read_errors("exam/read", exc.args[1] if len(exc.args) > 1 else {})
+        raise HTTPException(status_code=502, detail=str(exc.args[0]))
+    _log_read_errors("exam/read", out.get("readErrors"))
+    return {
+        "method": "vision",
+        "pages": out["pages"],
+        "pagesRead": out["pagesRead"],
+        "failedPages": out["failedPages"],
+        "readUsage": _sum_read_usage(usages, read_model),
+        "warnings": out["warnings"],
+    }
+
+
+def _mistral_read_body(data: bytes, filename: str) -> dict:
+    """
+    Mistral OCR read of /exam/read: ONE synchronous `run_ocr` call (no batch,
+    no figure-annotation pass, no knowledge-base cache). Raises on failure.
+    """
+    from app.rag.ocr4.client import OCR_MODEL, billed_pages, estimated_cost, run_ocr
+
+    raw = run_ocr(data, filename or "exam.pdf")
+    out = mistral_pages_to_read(raw)  # VisionReadError when no page has text
+    return {
+        "method": "vision",
+        "pages": out["pages"],
+        "pagesRead": out["pagesRead"],
+        "failedPages": out["failedPages"],
+        "readUsage": {
+            "pages": billed_pages(raw),
+            "cost_usd": estimated_cost(raw),
+            "model": OCR_MODEL,
+        },
+        "warnings": out["warnings"],
+    }
+
+
+@app.post("/exam/read")
+def exam_read(
+    file: UploadFile = File(...),
+    cutProvider: str = Form(default=""),
+    cutApiKey: str = Form(default=""),
+    readModel: str = Form(default=DEFAULT_READ_MODEL),
+    reader: str = Form(default=DEFAULT_READER),
+):
+    """
+    READ ONLY step for photo exams: a person checks the transcription before
+    anything is cut or corrected.
+
+    Native-text document (.docx, PDF with a text layer) → {"method": "native"}:
+    nothing else is done, no model call.
+
+    Scanned PDF, `reader` = "sonnet" (default) + cutProvider="anthropic" +
+    cutApiKey → every page (≤ 60) is transcribed by `readModel` (default
+    claude-sonnet-5-5, effort low), NO cutting.
+    Scanned PDF, `reader` = "mistral" → Mistral OCR (server key
+    MISTRAL_API_KEY, one synchronous call); if it fails for the whole document
+    and a Claude key was sent, Sonnet reads it with a warning.
+    200 → {"method": "vision", "reader": "mistral"|"sonnet",
+           "pages": [{"n": 1, "text": "…"}, …],
+           "pagesRead": int, "failedPages": [int],
+           "readUsage": {"input_tokens", "output_tokens", "model"}   (sonnet)
+                      | {"pages", "cost_usd", "model"}               (mistral),
+           "warnings": [str]}
+    400 → over 60 pages. 422 → scanned without key / Mistral not configured.
+    502 → no page read. The key is never logged nor returned.
+    """
+    ext, data, text, pages = _extract_upload(file, "exam/read")
     cut_key = (cutApiKey or "").strip()
-    use_model = (cutProvider or "").strip().lower() == "anthropic" and bool(cut_key)
-    if use_model:
-        cut_model = (cutModel or "").strip() or DEFAULT_CUT_MODEL
+    choice = normalize_reader(reader)
+    scanned = ext == "pdf" and is_scanned_pdf(len(text), pages)
+    action = exam_read_action(ext, scanned, cutProvider, cut_key, choice)
+    if action == "native":
+        return {"method": "native"}
+    if action == "refuse":
+        raise HTTPException(status_code=422, detail=SCANNED_PDF_DETAIL)
+    if (pages or 0) > MAX_VISION_PAGES:
+        raise HTTPException(
+            status_code=400,
+            detail=TOO_MANY_PAGES_DETAIL.format(pages=pages, max=MAX_VISION_PAGES),
+        )
+    read_model = (readModel or "").strip() or DEFAULT_READ_MODEL
+    claude_ok = scanned_pdf_action(cutProvider, cut_key) == "vision"
 
-        def boundary_fn(window_text: str):
-            raw = _call_anthropic(
-                CUT_SYSTEM_PROMPT,
-                [{"role": "user", "parts": [{"text": window_text}]}],
-                api_key=cut_key,
-                model=cut_model,
-                response_schema=CUT_RESPONSE_SCHEMA,
-                effort="low",
-            )
-            return raw  # parsed and validated in exam_chunks
+    def mistral_read() -> dict:
+        return _mistral_read_body(data, file.filename or "exam.pdf")
 
-        start_usage_accumulator()
-    out = build_exam_chunks(text, max_questions=max_q, boundary_fn=boundary_fn)
+    def sonnet_read() -> dict:
+        return _sonnet_read_body(data, pages, cut_key, read_model)
+
+    try:
+        return read_exam_pages(
+            choice,
+            # Same source as the knowledge-base OCR (ocr4.client._client).
+            mistral_configured=bool(os.getenv("MISTRAL_API_KEY", "").strip()),
+            claude_available=claude_ok,
+            mistral_read=mistral_read,
+            sonnet_read=sonnet_read,
+        )
+    except MistralNotConfigured as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except HTTPException:
+        raise
+    except VisionReadError as exc:  # Mistral found no text, no Claude fallback
+        raise HTTPException(status_code=502, detail=str(exc.args[0]))
+    except Exception as exc:  # Mistral call failed, no Claude fallback
+        safe_msg = _sanitize_error_detail("Mistral OCR failed", exc)
+        print(f"[exam/read] {safe_msg}")
+        raise HTTPException(status_code=502, detail="Lecture par Mistral OCR impossible.")
+
+
+@app.post("/exam/chunks")
+def exam_chunks(
+    file: Optional[UploadFile] = File(default=None),
+    text: str = Form(default=""),
+    maxQuestions: int = Form(default=8),
+    cutProvider: str = Form(default=""),
+    cutModel: str = Form(default=""),
+    cutApiKey: str = Form(default=""),
+    readModel: str = Form(default=DEFAULT_READ_MODEL),
+):
+    """
+    Split an exam into chunks of WHOLE questions for automatic correction.
+
+    Either `file` (.pdf / .docx, native text extraction; a scanned PDF is read
+    page by page by a Claude vision model when an Anthropic key is sent), or
+    `text` without `file`: a transcription already checked by a person
+    (from POST /exam/read) cut as is → "method": "text".
+
+    Without cutProvider="anthropic" + cutApiKey: numbering rules only, no paid
+    call. With them: a small Claude model (cutModel, default claude-haiku-5-5,
+    effort low) returns question boundaries as line numbers; the text itself is
+    cut by the code. Any model failure falls back to the rules with a warning.
+    The key is never logged nor returned.
+
+    Scanned PDF + cutProvider="anthropic" + cutApiKey: each page (≤ 60) is
+    rendered to JPEG and transcribed by `readModel` (default
+    claude-sonnet-5-5, effort low), 4 pages at a time; the joined text then
+    takes the same path as native text. (z_api no longer uses this branch: it
+    calls /exam/read, has the text checked, then sends `text`.)
+
+    200 → {"method": "native"|"vision"|"text", "pages": int|null, "chars": int,
+           "questions": int, "chunks": [str], "warnings": [str],
+           "cutBy": "model"|"rules",
+           "cutUsage": {"input_tokens", "output_tokens", "model"}|null,
+           "pagesRead": int|null,
+           "readUsage": {"input_tokens", "output_tokens", "model"}|null}
+    400 → neither file nor text; scanned PDF over 60 pages (vision path).
+    422 → PDF without a usable text layer (scanned) and no Anthropic key;
+          empty text.
+    502 → vision path where no page at all could be read.
+    """
+    max_q = max(1, min(int(maxQuestions or 8), 50))
+    cut_key = (cutApiKey or "").strip()
+    boundary_fn = _boundary_fn_for(cutProvider, cutModel, cut_key)
+    use_model = boundary_fn is not None
+    pages: int | None = None
+    pages_read: int | None = None
+    read_usage = None
+
+    if file is None or not (file.filename or ""):
+        if not (text or "").strip():
+            raise HTTPException(status_code=400, detail="Fichier ou texte requis.")
+        if use_model:
+            start_usage_accumulator()
+        try:
+            out = build_text_exam_chunks(text, max_questions=max_q, boundary_fn=boundary_fn)
+        except ValueError as exc:  # empty after cleaning
+            raise HTTPException(status_code=422, detail=str(exc))
+        method = "text"
+        text_chars = out["chars"]
+    else:
+        ext, data, text, pages = _extract_upload(file, "exam/chunks")
+        scanned = ext == "pdf" and is_scanned_pdf(len(text), pages)
+        if scanned and scanned_pdf_action(cutProvider, cut_key) != "vision":
+            raise HTTPException(status_code=422, detail=SCANNED_PDF_DETAIL)
+        if not scanned and not text.strip():
+            raise HTTPException(status_code=422, detail="Aucun texte extractible du document.")
+        if scanned:
+            # Vision path (scanned_pdf_action said "vision": Anthropic + key).
+            page_images = _render_scanned(data, pages, "exam/chunks")
+            pages = len(page_images)
+            read_model = (readModel or "").strip() or DEFAULT_READ_MODEL
+            read_page, usages = _page_reader_for(page_images, cut_key, read_model)
+            if use_model:
+                start_usage_accumulator()  # cut usage only: page threads don't share it
+            try:
+                out = build_scanned_exam_chunks(
+                    pages, read_page, max_questions=max_q, boundary_fn=boundary_fn
+                )
+            except ValueError as exc:  # too many pages
+                raise HTTPException(status_code=400, detail=str(exc))
+            except VisionReadError as exc:
+                _log_read_errors("exam/chunks", exc.args[1] if len(exc.args) > 1 else {})
+                raise HTTPException(status_code=502, detail=str(exc.args[0]))
+            _log_read_errors("exam/chunks", out.get("readErrors"))
+            pages_read = out["pagesRead"]
+            read_usage = _sum_read_usage(usages, read_model)
+            text_chars = out["chars"]
+            method = "vision"
+        else:
+            if use_model:
+                start_usage_accumulator()
+            out = build_exam_chunks(text, max_questions=max_q, boundary_fn=boundary_fn)
+            text_chars = len(text)
+            method = "native"
     if out.get("cutError"):
         print(
             "[exam/chunks] model cut failed, rules used: "
@@ -264,15 +532,44 @@ def exam_chunks(
                 "model": acc.get("model"),
             }
     return {
-        "method": "native",
+        "method": method,
         "pages": pages,
-        "chars": len(text),
+        "chars": text_chars,
         "questions": out["questions"],
         "chunks": out["chunks"],
         "warnings": out["warnings"],
         "cutBy": out.get("cutBy", "rules"),
         "cutUsage": cut_usage,
+        "pagesRead": pages_read,
+        "readUsage": read_usage,
     }
+
+
+# ─── Photos of exam pages → one PDF ─────────────────────────────────────
+@app.post("/exam/images-to-pdf")
+def exam_images_to_pdf(files: Optional[List[UploadFile]] = File(default=None)):
+    """
+    Photos of printed pages (jpg/jpeg/png/webp, 1 to 60, in page order) → one
+    PDF, one page per image in the order received. EXIF orientation applied,
+    long side ≤ 2200 px, JPEG ~82, page size = image size. No paid call.
+
+    200 → application/pdf bytes.
+    400 → no file, more than 60, or an unsupported / corrupt image (named).
+    """
+    items = [f for f in (files or []) if f is not None and (f.filename or "")]
+    try:
+        if len(items) > MAX_IMAGES:  # refuse before reading every upload
+            raise ImageInputError(
+                f"Trop d'images : {len(items)} reçues, {MAX_IMAGES} au maximum."
+            )
+        pdf = images_to_pdf([(f.filename or "", f.file.read()) for f in items])
+    except ImageInputError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return Response(
+        content=pdf,
+        media_type="application/pdf",
+        headers={"Content-Disposition": 'inline; filename="pages.pdf"'},
+    )
 
 
 class ClassifyRequest(BaseModel):

@@ -219,7 +219,10 @@ def _call_anthropic(
     model: Optional[str] = None,
     response_schema: Optional[Dict[str, Any]] = None,
     effort: str = "high",
+    messages: Optional[List[Dict[str, Any]]] = None,
 ) -> str:
+    """`messages` (optional): ready Anthropic messages (e.g. with image blocks)
+    used as-is instead of converting `contents`."""
     import anthropic
 
     resolved_model = (model or DEFAULT_ANTHROPIC_MODEL).strip()
@@ -229,7 +232,8 @@ def _call_anthropic(
     if not key:
         raise RuntimeError("ANTHROPIC_API_KEY not configured")
     client = anthropic.Anthropic(api_key=key)
-    messages = contents_to_messages(contents)
+    if messages is None:
+        messages = contents_to_messages(contents)
     modern = _is_modern_anthropic(resolved_model)
 
     effective_system = system_prompt or ""
@@ -334,6 +338,51 @@ def _call_anthropic(
             parts.append(getattr(block, "text", ""))
     raw = "".join(parts)
     return _unwrap_json_payload(raw, wrapped)
+
+
+def anthropic_image_to_text(
+    system_prompt: str,
+    image_bytes: bytes,
+    *,
+    api_key: str,
+    model: str,
+    prompt: str = "",
+    media_type: str = "image/jpeg",
+    effort: str = "low",
+) -> Tuple[str, Optional[Dict[str, Any]]]:
+    """
+    One image + prompt → plain text, through the same request path as
+    _call_anthropic (modern models: adaptive thinking, streaming, no
+    temperature, `effort`; no response schema).
+
+    Returns (text, usage) where usage is this call's
+    {input_tokens, output_tokens, cache_*, model} (None if unavailable).
+    The key is never logged.
+    """
+    import base64
+
+    content: List[Dict[str, Any]] = [
+        {
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": media_type,
+                "data": base64.standard_b64encode(image_bytes).decode("ascii"),
+            },
+        }
+    ]
+    if prompt:
+        content.append({"type": "text", "text": prompt})
+    text = _call_anthropic(
+        system_prompt,
+        [],
+        api_key=api_key,
+        model=model,
+        response_schema=None,
+        effort=effort,
+        messages=[{"role": "user", "content": content}],
+    )
+    return text, get_last_usage()
 
 
 def _call_openai_compatible(

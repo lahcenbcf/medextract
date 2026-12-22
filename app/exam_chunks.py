@@ -3,7 +3,9 @@ Exam → chunks of WHOLE questions, for automatic correction (POST /exam/chunks)
 
 Pure functions only: no I/O, no OCR, no network, no paid call. The endpoint in
 app/main.py extracts the text natively (PyMuPDF / python-docx via the existing
-extractors) and hands it here.
+extractors) and hands it here. A scanned PDF is transcribed page by page by a
+vision model injected as read_page_fn (transcribe_pages); the joined text then
+takes exactly the same path as native text.
 
 Pipeline:
   1. clean_extracted_text  — drop extractor markers (<!--loc:…-->, [[IMG_n]]).
@@ -747,6 +749,232 @@ def _cut_by_model(
     seqs = sorted(printed)
     texts = _attach_key(packed, [printed[s] for s in seqs], key, raw_key, warnings)
     return {"questions": len(seqs), "chunks": texts, "warnings": warnings}
+
+
+# ─── Scanned PDF: page transcription by a vision model ──────────────────
+# The model call is injected (read_page_fn), so this stays network-free.
+DEFAULT_READ_MODEL = "claude-sonnet-5-5"
+MAX_VISION_PAGES = 60
+VISION_WORKERS = 4
+TOO_MANY_PAGES_DETAIL = (
+    "PDF scanné trop long : {pages} pages, {max} au maximum pour la lecture par le modèle."
+)
+
+TRANSCRIBE_SYSTEM_PROMPT = """Tu transcris la photo ou le scan d'une page imprimée d'un examen de médecine.
+
+Transcris le texte imprimé de la page fidèlement et en entier, dans l'ordre de lecture, en texte brut.
+
+Règles :
+- Garde exactement les numéros des questions, les lettres ou numéros des propositions et les retours à la ligne.
+- Ne corrige rien, ne traduis rien, ne résume rien et ne réponds à aucune question.
+- Ignore l'écriture manuscrite, les coches, les cercles et le surlignage faits par un étudiant : ce ne sont pas les réponses officielles.
+- En revanche, transcris un corrigé imprimé (« corrigé type », grille ou tableau de réponses) si la page en contient un.
+- Là où apparaît une image, un ECG, une radiographie, un graphique ou un schéma, écris sur une ligne seule : [FIGURE : <description très courte>]
+- Rends les tableaux ligne par ligne, avec « | » entre les cellules.
+- Si un mot ou une ligne ne peut pas être lu, écris [ILLISIBLE] à sa place plutôt que de deviner.
+- Ne renvoie rien d'autre que la transcription : pas de titre, pas de commentaire, pas de balises Markdown."""
+
+VISION_ALL_FAILED_DETAIL = (
+    "Lecture du PDF scanné par le modèle impossible : aucune page n'a pu être lue."
+)
+
+# read_page_fn(page_index_0_based) -> transcription text (raises on failure)
+ReadPageFn = Callable[[int], str]
+
+
+class VisionReadError(RuntimeError):
+    """Every page failed. args = (French detail, {page_number: error})."""
+
+
+def scanned_pdf_action(cut_provider: str, cut_api_key: str) -> str:
+    """What to do with a scanned PDF: "vision" (Anthropic + key) or "refuse" (422)."""
+    if (cut_provider or "").strip().lower() == "anthropic" and (cut_api_key or "").strip():
+        return "vision"
+    return "refuse"
+
+
+def page_failed_marker(page_number: int) -> str:
+    return f"[PAGE {page_number} ILLISIBLE]"
+
+
+def transcribe_pages(
+    page_count: int,
+    read_page_fn: ReadPageFn,
+    max_workers: int = VISION_WORKERS,
+    retries: int = 1,
+) -> Dict[str, Any]:
+    """
+    Read every page with read_page_fn (a few at a time), in page order.
+
+    A page that fails (exception or empty text) is retried `retries` times; if
+    it still fails, `[PAGE n ILLISIBLE]` takes its place and a warning names it.
+
+    Returns {"text": str (pages joined by a blank line),
+             "pages": [{"n": 1-based page number, "text": str}],
+             "pagesRead": int, "warnings": [str],
+             "failed": [page numbers 1-based],
+             "errors": {page_number: "Type: message"}}.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    errors: Dict[int, str] = {}
+
+    def read_one(idx: int) -> Optional[str]:
+        last = ""
+        for _ in range(1 + max(0, retries)):
+            try:
+                txt = (read_page_fn(idx) or "").strip()
+                if txt:
+                    return txt
+                last = "ValueError: transcription vide"
+            except Exception as exc:  # one bad page must not fail the exam
+                last = f"{type(exc).__name__}: {exc}"[:300]
+        errors[idx + 1] = last
+        return None
+
+    if page_count <= 0:
+        return {"text": "", "pages": [], "pagesRead": 0, "warnings": [], "failed": [], "errors": {}}
+    with ThreadPoolExecutor(max_workers=max(1, min(max_workers, page_count))) as pool:
+        results = list(pool.map(read_one, range(page_count)))  # map keeps order
+
+    failed = [i + 1 for i, r in enumerate(results) if r is None]
+    texts = [r if r is not None else page_failed_marker(i + 1) for i, r in enumerate(results)]
+    warnings = [
+        f"Page {n} illisible : la lecture par le modèle a échoué deux fois, "
+        f"« {page_failed_marker(n)} » mis à sa place."
+        for n in failed
+    ]
+    return {
+        "text": "\n\n".join(texts),
+        "pages": [{"n": i + 1, "text": t} for i, t in enumerate(texts)],
+        "pagesRead": page_count - len(failed),
+        "warnings": warnings,
+        "failed": failed,
+        "errors": errors,
+    }
+
+
+def vision_markup_warnings(text: str) -> List[str]:
+    """Warnings for the markers the transcription leaves for the reviewer."""
+    warnings: List[str] = []
+    illegible = (text or "").count("[ILLISIBLE]")
+    if illegible:
+        warnings.append(
+            f"{illegible} passage(s) illisible(s) signalé(s) [ILLISIBLE] : "
+            "à vérifier sur la photo."
+        )
+    figures = len(re.findall(r"\[FIGURE\b", text or ""))
+    if figures:
+        warnings.append(f"{figures} figure(s) signalée(s) : à insérer à la relecture")
+    return warnings
+
+
+def build_scanned_exam_chunks(
+    page_count: int,
+    read_page_fn: ReadPageFn,
+    max_questions: int = 8,
+    max_chars: int = MAX_CHUNK_CHARS,
+    boundary_fn: Optional[BoundaryFn] = None,
+    max_workers: int = VISION_WORKERS,
+) -> Dict[str, Any]:
+    """
+    Scanned PDF: transcribe every page (read_page_fn), join them with a blank
+    line, then the SAME cleaning / answer-key split / cutting as native text.
+
+    Raises ValueError(TOO_MANY_PAGES_DETAIL…) beyond MAX_VISION_PAGES.
+    Returns build_exam_chunks' dict plus "method": "vision", "pagesRead",
+    "failedPages", "readErrors" and "chars" (cleaned transcription length);
+    the reading warnings come first.
+    """
+    if page_count > MAX_VISION_PAGES:
+        raise ValueError(TOO_MANY_PAGES_DETAIL.format(pages=page_count, max=MAX_VISION_PAGES))
+    read = transcribe_pages(page_count, read_page_fn, max_workers=max_workers)
+    if read["pagesRead"] == 0:
+        # Nothing read: don't pay a cutting model to split error markers.
+        raise VisionReadError(VISION_ALL_FAILED_DETAIL, read["errors"])
+    text = clean_extracted_text(read["text"])
+    out = build_exam_chunks(text, max_questions=max_questions, max_chars=max_chars, boundary_fn=boundary_fn)
+    out["warnings"] = read["warnings"] + vision_markup_warnings(text) + out["warnings"]
+    out["method"] = "vision"
+    out["pagesRead"] = read["pagesRead"]
+    out["failedPages"] = read["failed"]
+    out["readErrors"] = read["errors"]
+    out["chars"] = len(text)
+    return out
+
+
+# ─── Read only (POST /exam/read) and cut a checked text ─────────────────
+# Photo exams: the pages are read first, a HUMAN checks the transcription,
+# then the checked text is cut (POST /exam/chunks with `text`).
+EMPTY_TEXT_DETAIL = "Texte vide : rien à découper."
+
+
+def exam_read_action(
+    ext: str, scanned: bool, cut_provider: str, cut_api_key: str, reader: str = "sonnet"
+) -> str:
+    """What POST /exam/read does: "native" (real text layer or .docx: nothing
+    to read, no model call), "mistral" (scanned PDF, reader="mistral": no
+    Claude key needed), "vision" (scanned PDF + Anthropic key) or "refuse"
+    (scanned PDF without key → 422)."""
+    if (ext or "").lower() != "pdf" or not scanned:
+        return "native"
+    if (reader or "").strip().lower() == "mistral":
+        return "mistral"
+    return scanned_pdf_action(cut_provider, cut_api_key)
+
+
+def read_scanned_pages(
+    page_count: int,
+    read_page_fn: ReadPageFn,
+    max_workers: int = VISION_WORKERS,
+) -> Dict[str, Any]:
+    """
+    Scanned PDF, READ ONLY: transcribe every page, no cutting.
+
+    Raises ValueError(TOO_MANY_PAGES_DETAIL…) beyond MAX_VISION_PAGES and
+    VisionReadError when no page at all could be read.
+    Returns {"pages": [{"n", "text"}] (a failed page holds « [PAGE n ILLISIBLE] »),
+             "pagesRead", "failedPages", "readErrors",
+             "warnings": reading warnings + marker warnings}.
+    """
+    if page_count > MAX_VISION_PAGES:
+        raise ValueError(TOO_MANY_PAGES_DETAIL.format(pages=page_count, max=MAX_VISION_PAGES))
+    read = transcribe_pages(page_count, read_page_fn, max_workers=max_workers)
+    if read["pagesRead"] == 0:
+        raise VisionReadError(VISION_ALL_FAILED_DETAIL, read["errors"])
+    pages = [{"n": p["n"], "text": clean_extracted_text(p["text"])} for p in read["pages"]]
+    joined = "\n\n".join(p["text"] for p in pages)
+    return {
+        "pages": pages,
+        "pagesRead": read["pagesRead"],
+        "failedPages": read["failed"],
+        "readErrors": read["errors"],
+        "warnings": read["warnings"] + vision_markup_warnings(joined),
+    }
+
+
+def build_text_exam_chunks(
+    text: str,
+    max_questions: int = 8,
+    max_chars: int = MAX_CHUNK_CHARS,
+    boundary_fn: Optional[BoundaryFn] = None,
+) -> Dict[str, Any]:
+    """
+    Cut a text sent as is (a transcription checked by a person): the SAME
+    cleaning / answer-key split / cutting as native text. Markers left in the
+    text ([ILLISIBLE], [FIGURE : …]) give warnings first.
+
+    Raises ValueError(EMPTY_TEXT_DETAIL) on an empty text.
+    Returns build_exam_chunks' dict plus "method": "text" and "chars".
+    """
+    cleaned = clean_extracted_text(text)
+    if not cleaned:
+        raise ValueError(EMPTY_TEXT_DETAIL)
+    out = build_exam_chunks(cleaned, max_questions=max_questions, max_chars=max_chars, boundary_fn=boundary_fn)
+    out["warnings"] = vision_markup_warnings(cleaned) + out["warnings"]
+    out["method"] = "text"
+    out["chars"] = len(cleaned)
+    return out
 
 
 # ─── Entry point ────────────────────────────────────────────────────────
