@@ -435,6 +435,7 @@ Renvoie un objet JSON {"items": [...]}, un élément par début de bloc, dans l'
 Règles :
 - Une ligne de proposition, lettrée ou numérotée (« A. », « B) », « a- », ou « 1. » dans la liste d'énoncés d'une question de type K), n'est JAMAIS un début de question.
 - Une question de type K (énoncés numérotés 1, 2, 3… suivis de combinaisons lettrées comme « A. 1+2 », « B. 1+3 ») est UNE SEULE question : un seul élément, à la ligne de son énoncé.
+- Même règle quand les énoncés sont en minuscules (a, b, c, d, e) et les combinaisons en majuscules, sur une ou plusieurs lignes (« A(a-b) B (a-c) C (d-e) D (b-e) E : toutes les réponses sont justes », ou sans tiret : « A(b-c) B(e) C(abc) ») : UNE SEULE question. La ligne de combinaisons appartient à la question qui la précède ; ce n'est ni un début de question, ni un bloc « other ».
 - Les sous-questions d'un cas clinique sont des questions distinctes : un élément « question » chacune, avec l'identifiant du cas.
 - Une question sans cas clinique a "case": null.
 - Ne saute aucune question. N'invente aucun numéro de ligne absent du texte.

@@ -156,10 +156,33 @@ def _page_tables(page: Dict[str, Any]) -> Dict[str, str]:
     return out
 
 
+# Formats a browser shows; anything else is left as its text marker.
+_IMAGE_MIMES = {"png": "image/png", "jpeg": "image/jpeg", "jpg": "image/jpeg", "webp": "image/webp"}
+MAX_IMAGE_B64 = 8_000_000  # ~6 MB once decoded
+
+
+def _page_images(page: Dict[str, Any]) -> List[Dict[str, str]]:
+    """The pictures Mistral cut out of a page: [{"id", "mime", "data" (base64)}]."""
+    out: List[Dict[str, str]] = []
+    for img in page.get("images") or []:
+        if not isinstance(img, dict) or not img.get("id"):
+            continue
+        data = str(img.get("image_base64") or "")
+        mime = _IMAGE_MIMES.get(str(img["id"]).rsplit(".", 1)[-1].lower(), "")
+        m = re.match(r"data:(image/[a-z+]+);base64,", data[:64], re.I)
+        if m:
+            mime = m.group(1).lower()
+            data = data[m.end():]
+        if not data or mime not in _IMAGE_MIMES.values() or len(data) > MAX_IMAGE_B64:
+            continue
+        out.append({"id": str(img["id"]), "mime": mime, "data": data})
+    return out
+
+
 def mistral_pages_to_read(raw: Dict[str, Any]) -> Dict[str, Any]:
     """
     A Mistral OCR response → the read-only result of the Sonnet path:
-    {"pages": [{"n", "text"}], "pagesRead", "failedPages", "readErrors",
+    {"pages": [{"n", "text", "images"?}], "pagesRead", "failedPages", "readErrors",
      "warnings"}. A page with no text → « [PAGE n ILLISIBLE] » + a warning.
     Raises VisionReadError when no page has any text.
     """
@@ -179,7 +202,13 @@ def mistral_pages_to_read(raw: Dict[str, Any]) -> Dict[str, Any]:
             failed.append(n)
             errors[n] = "ValueError: page sans texte"
             txt = page_failed_marker(n)
-        pages.append({"n": n, "text": txt})
+        # Ids can start again at img-0 on every page: make them unique in the exam.
+        txt = re.sub(r"(\[FIGURE : image )(?=[^\]\n]+\])", rf"\g<1>p{n}-", txt)
+        entry: Dict[str, Any] = {"n": n, "text": txt}
+        images = [{**i, "id": f"p{n}-{i['id']}"} for i in _page_images(page)]
+        if images:
+            entry["images"] = images
+        pages.append(entry)
     if not pages or len(failed) == len(pages):
         raise VisionReadError(VISION_ALL_FAILED_DETAIL, errors)
     warnings = [
